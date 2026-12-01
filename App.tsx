@@ -121,6 +121,8 @@ const App: React.FC = () => {
 
   const [sectorSettingsMap, setSectorSettingsMap] = useState<Record<string, AppSettings>>({});
   const lastFetchedAtMap = useRef<Record<string, string>>({});
+  // Ref persistente para evitar disparos duplicados del sondeo de meta (no es estado, no dispara re-renders).
+  const lastPollRef = useRef<number>(0);
 
   const [indicativeOptions, setIndicativeOptions] = useState<string[]>([]);
   const [statusOptions, setStatusOptions] = useState<string[]>([]);
@@ -304,7 +306,7 @@ const [reportOperatorOptions, setReportOperatorOptions] = useState<string[]>([])
               setVisualizationSectorsData(visData);
               setSectorSettingsMap(allSectorSettings);
               setSettings(finalSettings);
-              console.info('[App] getShiftData (visualizacion) auth=' + JSON.stringify(data.auth) + ' units=' + (allUnits?.length || 0));
+              console.info('[App] getShiftData (visualizacion) auth=' + JSON.stringify(data.auth) + ' units=' + (data.units?.length || 0));
               if (data.updatedAt) lastShiftTimestampRef.current = data.updatedAt;
             } catch (e) {
               console.error('Error aggregating sector data:', e);
@@ -650,8 +652,47 @@ id: d.id,
 
   useEffect(() => { togglingUnitIdRef.current = togglingUnitId; }, [togglingUnitId]);
 
+  /**
+   * Aplica unidades cambiadas al estado local (merge) en lugar de recargar todo el turno.
+   * Se usa en el sondeo selectivo por unidad para evitar descargar ~397 KB por cambio.
+   */
+  const applyChangedUnits = (unitsById: UnitData[]) => {
+    if (!unitsById || unitsById.length === 0) return;
+    const changedById = new Map<string, UnitData>();
+    unitsById.forEach(u => {
+      const key = String(u.unit_id || u.id || '').trim();
+      if (key) changedById.set(key, u);
+    });
+    if (changedById.size === 0) return;
+
+    setUnits(prev => prev.map(u => {
+      const key = String(u.unit_id || u.id || '').trim();
+      const changed = changedById.get(key);
+      return changed ? { ...u, ...changed } : u;
+    }));
+
+    setVisualizationSectorsData(prev => {
+      const changedKeys = Array.from(changedById.keys());
+      const next: Record<string, { units: UnitData[]; settings: AppSettings }> = { ...prev };
+      Object.keys(next).forEach(sector => {
+        const sectorData = next[sector];
+        if (!sectorData || !sectorData.units) return;
+        const hasChange = sectorData.units.some(u => changedKeys.includes(String(u.unit_id || u.id || '').trim()));
+        if (!hasChange) return;
+        sectorData.units = sectorData.units.map(u => {
+          const key = String(u.unit_id || u.id || '').trim();
+          const changed = changedById.get(key);
+          return changed ? { ...u, ...changed } : u;
+        });
+      });
+      return next;
+    });
+  };
+
   // Sincronización entre despachadores: Apps Script no puede hacer push, así
-  // que se sondea el meta del turno cada 10 s. La consulta solo trae el timestamp.
+  // que se sondea el meta del turno cada 15 s. La consulta solo trae el timestamp
+  // (743 bytes). Si algo cambió, se descargan solo las unidades modificadas
+  // (sondeo selectivo por unidad), no el turno completo (~397 KB).
   useEffect(() => {
     if (currentView !== 'VISUALIZATION' || isReadOnly) return;
     let checking = false;
@@ -659,24 +700,46 @@ id: d.id,
       if (typeof google === 'undefined' || !google.script || !google.script.run) return;
       // Pestaña en segundo plano: no gastar lecturas de RTDB.
       if (document.visibilityState === 'hidden') return;
+      // Evitar disparos duplicados por focus/visibilitychange justo después del tick del temporizador.
+      if (Date.now() - lastPollRef.current < 25000) { checking = false; return; }
+      lastPollRef.current = Date.now();
       // No sobrescribir el valor optimista mientras se guarda el clic local.
       if (togglingUnitIdRef.current || checking) return;
       checking = true;
-      // Sondeo barato: primero solo el meta del turno (lectura minima). El turno
-      // completo se baja unicamente cuando cambio algo.
+      // Sondeo barato: primero solo el meta del turno (lectura minima). Si el
+      // timestamp cambio, se descargan SOLO las unidades que cambiaron (sondeo
+      // selectivo por unidad) en lugar de todo el turno (~397 KB).
       google.script.run
         .withSuccessHandler((res: { updatedAt?: string } | null) => {
           checking = false;
           if (togglingUnitIdRef.current) return;
           const updatedAt = res && res.updatedAt ? res.updatedAt : '';
           if (!updatedAt || updatedAt === lastShiftTimestampRef.current) return;
-          loadDataRef.current(selectedDate, settings.turno, 'VISUALIZATION', true);
+          google.script.run
+            .withSuccessHandler((changedUnits: Array<{ unitId: string; sector: string; updatedAt: string }>) => {
+              if (togglingUnitIdRef.current) return;
+              if (!changedUnits || changedUnits.length === 0) {
+                lastShiftTimestampRef.current = updatedAt;
+                return;
+              }
+              google.script.run
+                .withSuccessHandler((unitsById: UnitData[]) => {
+                  checking = false;
+                  if (togglingUnitIdRef.current) return;
+                  applyChangedUnits(unitsById);
+                  lastShiftTimestampRef.current = updatedAt;
+                })
+                .withFailureHandler(() => { checking = false; })
+                .getUnitsByIds(selectedDate, settings.turno, changedUnits);
+            })
+            .withFailureHandler(() => { checking = false; })
+            .getChangedUnits(selectedDate, settings.turno, lastShiftTimestampRef.current);
         })
         .withFailureHandler(() => { checking = false; })
         .checkShiftTimestamp(selectedDate, settings.turno);
     };
     const onVisible = () => { if (document.visibilityState === 'visible') check(); };
-    const timer = window.setInterval(check, 10000);
+    const timer = window.setInterval(check, 15000);
     document.addEventListener('visibilitychange', onVisible);
     window.addEventListener('focus', onVisible);
     return () => {

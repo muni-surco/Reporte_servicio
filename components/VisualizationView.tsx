@@ -111,6 +111,11 @@ const VisualizationView: React.FC<VisualizationViewProps> = ({
     const isDifferentOperator = !isAvailable && (!availabilityOwner || availabilityOwner !== currentUserId);
     const canToggle = !!onToggleAvailability && !readOnly && !isToggling && !isDifferentOperator;
     const statusLabel = String(u.status || 'PATRULLANDO');
+    // Choferes en estado táctico PP.FF.: el interruptor disponible se pinta
+    // azul en vez de verde, para distinguirlos de un chofer patrullando.
+    const isChoferTacticoPPFF = u.type === 'CHOFER' && isTacticoPPFFStatus(u.status);
+    const availableToggleClass = isChoferTacticoPPFF ? 'bg-blue-600 justify-end' : 'bg-green-500 justify-end';
+    const availableIconClass = isChoferTacticoPPFF ? 'text-blue-600' : 'text-green-600';
     const toggleTitle = readOnly
       ? 'La disponibilidad solo se puede cambiar en el turno actual'
       : isDifferentOperator
@@ -130,9 +135,9 @@ const VisualizationView: React.FC<VisualizationViewProps> = ({
           aria-checked={isAvailable}
           aria-label={`${u.id}: ${isAvailable ? 'disponible' : 'ocupado'}. Clic para ${isAvailable ? 'desactivar' : 'activar'}`}
           title={toggleTitle}
-          className={`relative inline-flex items-center w-[36px] h-[20px] rounded-full shrink-0 p-[2px] shadow-inner transition-colors ${isAvailable ? 'bg-green-500 justify-end' : 'bg-red-600 justify-start'} ${canToggle ? 'cursor-pointer hover:brightness-110' : 'cursor-not-allowed opacity-60'} ${isToggling ? 'animate-pulse' : ''}`}
+          className={`relative inline-flex items-center w-[36px] h-[20px] rounded-full shrink-0 p-[2px] shadow-inner transition-colors ${isAvailable ? availableToggleClass : 'bg-red-600 justify-start'} ${canToggle ? 'cursor-pointer hover:brightness-110' : 'cursor-not-allowed opacity-60'} ${isToggling ? 'animate-pulse' : ''}`}
         >
-          <span className={`flex items-center justify-center w-4 h-4 rounded-full bg-white shadow-sm ${isAvailable ? 'text-green-600' : 'text-red-600'}`}>
+          <span className={`flex items-center justify-center w-4 h-4 rounded-full bg-white shadow-sm ${isAvailable ? availableIconClass : 'text-red-600'}`}>
             {isAvailable ? (
               <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                 <path d="M5 13l4 4L19 7" />

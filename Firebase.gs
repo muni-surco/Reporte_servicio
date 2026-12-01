@@ -712,6 +712,7 @@ function rtdbGet(path) {
     }
 
     _fbReads++;
+    try { console.log('[RTDB_READ] path=' + path + ' bytes=' + (res.getContentText() || '').length); } catch (e) {}
     if (res.getResponseCode() === 404 || !res.getContentText() || res.getContentText() === 'null') return null;
     if (res.getResponseCode() !== 200) {
       const body = res.getContentText();
@@ -773,6 +774,7 @@ function rtdbGetAll(paths) {
       _fbReads++;
       const code = responses[i].getResponseCode();
       const text = responses[i].getContentText();
+      try { console.log('[RTDB_READ] path=' + chunk[i] + ' code=' + code + ' bytes=' + (text || '').length); } catch (e) {}
       if (code === 404 || !text || text === 'null') {
         results[start + i] = null;
         continue;

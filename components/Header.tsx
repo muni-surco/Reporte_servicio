@@ -180,10 +180,9 @@ interface HeaderProps {
     <button
       onClick={onLogout}
       title={`Cerrar sesión${userName ? ` (${userName})` : ''}`}
-      className="h-9 px-3 bg-slate-100 text-slate-600 hover:bg-slate-200 rounded-lg font-medium text-[12px] uppercase tracking-wider flex items-center gap-2 shadow-sm transition-all shrink-0"
+      className="h-9 w-9 px-0 bg-slate-100 text-slate-600 hover:bg-slate-200 rounded-lg font-medium text-[12px] uppercase tracking-wider flex items-center justify-center shadow-sm transition-all shrink-0"
     >
       <span className="material-symbols-outlined text-[18px]">logout</span>
-      <span className="hidden xl:inline">SALIR</span>
     </button>
   ) : null;
 
@@ -429,10 +428,9 @@ interface HeaderProps {
                 onClick={handleRefreshClick}
                 disabled={isRefreshing}
                 title="Actualizar"
-                className="h-9 px-4 bg-primary text-white rounded-lg font-medium text-[12px] uppercase tracking-wider flex items-center gap-2 shadow-sm hover:bg-primary-dark transition-all"
+                className="h-9 w-9 px-0 bg-primary text-white rounded-lg font-medium text-[12px] uppercase tracking-wider flex items-center justify-center shadow-sm hover:bg-primary-dark transition-all"
               >
                 <span className={`material-symbols-outlined text-[18px] ${isRefreshing ? 'animate-spin' : ''}`}>refresh</span>
-                ACTUALIZAR
               </button>
               {logoutButton}
             </div>
@@ -464,10 +462,9 @@ interface HeaderProps {
                     onClick={handleRefreshClick}
                     disabled={isRefreshing}
                     title="Actualizar"
-                    className="h-9 px-6 bg-primary text-white rounded-xl font-medium text-[12px] uppercase tracking-widest flex items-center justify-center gap-2 shadow-xl shadow-blue-200 active:scale-95 transition-all"
+                    className="h-9 w-9 px-0 bg-primary text-white rounded-xl font-medium text-[12px] uppercase tracking-widest flex items-center justify-center shadow-xl shadow-blue-200 active:scale-95 transition-all"
                   >
                     <span className={`material-symbols-outlined text-[18px] ${isRefreshing ? 'animate-spin' : ''}`}>refresh</span>
-                    <span className="hidden xl:inline">ACTUALIZAR DATOS</span>
                   </button>
                 ) : null}
                 {logoutButton}

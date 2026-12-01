@@ -1809,6 +1809,59 @@ function checkShiftTimestamp(dateStr, shift) {
   return { updatedAt: updatedAt || null };
 }
 
+/**
+ * Devuelve las unidades del turno que se modificaron desde `sinceTimestamp`.
+ * Lee solo el índice `modified_units` (muy pequeño: un entry por unidad cambiada),
+ * no el turno completo (~397 KB).
+ * @param {string} dateStr — 'YYYY-MM-DD'
+ * @param {string} shift — 'MAÑANA' | 'TARDE' | 'NOCHE'
+ * @param {string|null} sinceTimestamp — ISO string; si es null devuelve todas las modificadas
+ * @returns {Array<{unitId:string, sector:string, updatedAt:string}>}
+ */
+function getChangedUnits(dateStr, shift, sinceTimestamp) {
+  const metaPath = '_meta/units/' + dateStr + '_' + shift + '/modified_units';
+  const data = rtdbGet(metaPath);
+  if (!data || typeof data !== 'object') return [];
+  const result = [];
+  const since = sinceTimestamp ? new Date(sinceTimestamp).getTime() : 0;
+  for (const unitId in data) {
+    if (!Object.prototype.hasOwnProperty.call(data, unitId)) continue;
+    const entry = data[unitId];
+    if (!entry || typeof entry !== 'object') continue;
+    const entryTime = entry.updatedAt ? new Date(entry.updatedAt).getTime() : 0;
+    if (entryTime > since) {
+      result.push({ unitId: unitId, sector: entry.sector || '', updatedAt: entry.updatedAt || '' });
+    }
+  }
+  return result;
+}
+
+/**
+ * Lee varias unidades individuales del turno en batch (rtdbGetAll).
+ * @param {string} dateStr — 'YYYY-MM-DD'
+ * @param {string} shift — 'MAÑANA' | 'TARDE' | 'NOCHE'
+ * @param {Array<{unitId:string, sector:string}>} unitIds
+ * @returns {Array<object>} unidades encontradas (con _unitId y _sector adjuntos)
+ */
+function getUnitsByIds(dateStr, shift, unitIds) {
+  if (!unitIds || unitIds.length === 0) return [];
+  const paths = unitIds.map(function(item) {
+    return 'units/' + dateStr + '_' + shift + '/' + item.sector + '/' + item.unitId;
+  });
+  const results = rtdbGetAll(paths);
+  const out = [];
+  for (let i = 0; i < paths.length; i++) {
+    const data = results[i];
+    if (data && typeof data === 'object') {
+      const unit = _toUnitData(data);
+      unit._unitId = unitIds[i].unitId;
+      unit._sector = unitIds[i].sector;
+      out.push(unit);
+    }
+  }
+  return out;
+}
+
 function getPreviousKmEnd(currentDateStr, currentShift, unitId, sector) {
   if (!unitId) return '0';
   const kmCache = CacheService.getScriptCache();
@@ -2804,6 +2857,12 @@ function updateUnit(dateStr, shift, settings, unit) {
   // evitando perder los metadatos de los demas sectores.
   updates['_meta/units/' + dateStr + '_' + shift + '/updatedAt'] = timestamp;
   updates['_meta/units/' + dateStr + '_' + shift + '/' + targetSector + '/updatedAt'] = timestamp;
+  // Índice de unidades modificadas desde el último sondeo: permite al frontend
+  // descargar solo las unidades que cambiaron en lugar de todo el turno (~397 KB).
+  updates['_meta/units/' + dateStr + '_' + shift + '/modified_units/' + unit_id] = {
+    sector: targetSector,
+    updatedAt: timestamp
+  };
 
   if (unit.id && unit.kmEnd && unit.kmEnd !== '0') {
     const searchId = String(unit.id).trim().toUpperCase().replace(/[^A-Z0-9-]/g, '');
@@ -2967,6 +3026,11 @@ function setUnitAvailability(dateStr, shift, sector, unitId, disponible, session
     // Sin estos metas el polling (global y por sector) respondería `noChanges`.
     updates[metaBase + '/updatedAt'] = timestamp;
     updates[metaBase + '/' + storageSector + '/updatedAt'] = timestamp;
+    // Índice de unidades modificadas: permite sondeo selectivo por unidad.
+    updates[metaBase + '/modified_units/' + key] = {
+      sector: storageSector,
+      updatedAt: timestamp
+    };
     rtdbPatchMulti(updates);
 
     const cache = CacheService.getScriptCache();
@@ -3945,6 +4009,12 @@ function doPost(e) {
       case 'getShiftData':
         result = getShiftData(data.dateStr, data.shift, data.sector);
         break;
+      case 'getChangedUnits':
+        result = getChangedUnits(data.dateStr, data.shift, data.sinceTimestamp || null);
+        break;
+      case 'getUnitsByIds':
+        result = getUnitsByIds(data.dateStr, data.shift, data.unitIds || []);
+        break;
       case 'setupFirebase':
         result = setupFirebaseFromString(data.jsonKey);
         break;
@@ -3962,6 +4032,10 @@ function doPost(e) {
         break;
       case 'runLoadTest':
         result = runLoadTest(data.numWorkers || 15, data.savesPerWorker || 10);
+        break;
+      case 'firebaseUsage':
+        // Diagnostico de consumo de Firebase por ejecucion (contadores se reinician en cada ejecucion).
+        result = getFirebaseUsage();
         break;
       case 'cleanupTestData':
         result = cleanupTestData();

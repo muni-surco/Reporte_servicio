@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { ViewMode } from '../types';
 
 interface SidebarProps {
@@ -8,6 +8,68 @@ interface SidebarProps {
   userDisplayName?: string;
 }
 
+interface MenuGroup {
+  label: string;
+  icon: string;
+  items: { id: ViewMode; icon: string; label: string }[];
+}
+
+interface ExternalLink {
+  href: string;
+  icon: string;
+  label: string;
+}
+
+const EXTERNAL_GROUP_LABEL = 'Recursos externos';
+
+const menuGroups: MenuGroup[] = [
+  {
+    label: 'Operación',
+    icon: 'space_dashboard',
+    items: [
+      { id: 'DASHBOARD', icon: 'dashboard', label: 'Panel de Control' },
+      { id: 'VISUALIZATION', icon: 'description', label: 'Vista de Despachador' },
+      { id: 'RETEN', icon: 'swap_horizontal_circle', label: 'Registro de Retenes' },
+      { id: 'MAP', icon: 'map', label: 'Mapa de Cuadrantes' },
+    ],
+  },
+  {
+    label: 'Consultas',
+    icon: 'search',
+    items: [
+      { id: 'VEHICLE_SEARCH', icon: 'search', label: 'Buscador de Vehículos' },
+      { id: 'WANTED', icon: 'scan', label: 'Rostros Buscados' },
+    ],
+  },
+  {
+    label: 'Gestión y análisis',
+    icon: 'analytics',
+    items: [
+      { id: 'PERSONNEL', icon: 'group', label: 'Personal C4' },
+      { id: 'STATISTICS', icon: 'bar_chart', label: 'Estadísticas' },
+      { id: 'REPORTS', icon: 'summarize', label: 'Centro de Reportes' },
+    ],
+  },
+];
+
+const externalLinks: ExternalLink[] = [
+  {
+    href: 'https://script.google.com/a/macros/munisurco.gob.pe/s/AKfycbxa_ovUDOm_O4fHRAITZff42qVNJFIXL0MM7fMeZUwfOP9Fr3hiw9Dx4K2IpkqdMXVK/exec',
+    icon: 'videocam',
+    label: 'Mapa de Cámaras',
+  },
+  {
+    href: 'https://script.google.com/a/macros/munisurco.gob.pe/s/AKfycbwldHrl0EaMmJJt67XkHVkb_PDNixckDRSQIciTLyWbGKxq5ZVwljq9YDjy4LZV4GFu/exec',
+    icon: 'science',
+    label: 'Casos Forenses',
+  },
+  {
+    href: 'https://script.google.com/a/macros/munisurco.gob.pe/s/AKfycbxmfgdAOeI5tE4o11UuHK6GQX8v8S9Jh5SG-vgtPghUnWLu2kDboUqcQMvhLKLKBwuswA/exec',
+    icon: 'assignment',
+    label: 'Documentación',
+  },
+];
+
 const Sidebar: React.FC<SidebarProps> = ({ currentView, onViewChange, userName, userDisplayName }) => {
   const [isExpanded, setIsExpanded] = useState(false);
 
@@ -16,17 +78,44 @@ const Sidebar: React.FC<SidebarProps> = ({ currentView, onViewChange, userName, 
     ? displayName.split(/\s+/).filter(Boolean).slice(0, 2).map(w => w.charAt(0)).join('').toUpperCase()
     : 'C4';
 
-  const menuItems = [
-    { id: 'DASHBOARD' as ViewMode, icon: 'dashboard', label: 'Panel de Control' },
-    { id: 'RETEN' as ViewMode, icon: 'swap_horizontal_circle', label: 'Registro de Retenes' },
-    { id: 'VISUALIZATION' as ViewMode, icon: 'description', label: 'Vista de Despachador' },
-    { id: 'VEHICLE_SEARCH' as ViewMode, icon: 'search', label: 'Buscador de Vehículos' },
-    { id: 'PERSONNEL' as ViewMode, icon: 'group', label: 'Personal C4' },
-    { id: 'MAP' as ViewMode, icon: 'map', label: 'Mapa de Cuadrantes' },
-    { id: 'WANTED' as ViewMode, icon: 'scan', label: 'Rostros Buscados' },
-    { id: 'STATISTICS' as ViewMode, icon: 'bar_chart', label: 'Estadísticas' },
-    { id: 'REPORTS' as ViewMode, icon: 'summarize', label: 'Centro de Reportes' },
-  ];
+  // Etiqueta del grupo donde vive la vista activa.
+  const activeGroupLabel = menuGroups.find(g => g.items.some(i => i.id === currentView))?.label || menuGroups[0].label;
+
+  // Solo un submenú abierto a la vez. Al cambiar de vista se abre su grupo.
+  const [openGroup, setOpenGroup] = useState<string | null>(activeGroupLabel);
+  useEffect(() => { setOpenGroup(activeGroupLabel); }, [activeGroupLabel]);
+
+  const handleGroupClick = (label: string) => {
+    if (!isExpanded) {
+      setIsExpanded(true);
+      setOpenGroup(label);
+      return;
+    }
+    setOpenGroup(prev => (prev === label ? null : label));
+  };
+
+  // Tooltip de respaldo cuando el menú está colapsado.
+  const renderTooltip = (label: string) =>
+    !isExpanded ? (
+      <div className="absolute left-16 bg-slate-800 text-white text-[10px] py-1 px-2 rounded opacity-0 group-hover:opacity-100 pointer-events-none transition-opacity whitespace-nowrap z-50 uppercase tracking-widest border border-white/10">
+        {label}
+      </div>
+    ) : null;
+
+  const categoryRowClass = (isOpen: boolean, isActive: boolean) =>
+    `w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl transition-all group relative text-left ${isOpen
+      ? 'bg-white/5 text-white'
+      : isActive
+        ? 'text-white/80 hover:text-white hover:bg-white/10'
+        : 'text-slate-400 hover:text-white hover:bg-white/10'
+    }`;
+  const categoryLabelClass = `text-[10px] font-bold uppercase tracking-wider whitespace-nowrap transition-all duration-300 ${isExpanded ? 'opacity-100 translate-x-0' : 'opacity-0 -translate-x-4 pointer-events-none'}`;
+  const submenuItemClass = (isActive: boolean) =>
+    `w-full flex items-center gap-3 pl-3 pr-2 py-2 rounded-lg transition-all text-left ${isActive
+      ? 'bg-primary-dark text-white shadow-lg shadow-black/30'
+      : 'text-slate-400 hover:text-white hover:bg-white/10'
+    }`;
+  const submenuLabelClass = 'text-[10px] font-bold uppercase tracking-wider whitespace-nowrap truncate';
 
   return (
     <aside
@@ -49,67 +138,90 @@ const Sidebar: React.FC<SidebarProps> = ({ currentView, onViewChange, userName, 
       </div>
 
       {/* Navigation */}
-      <nav className="flex-1 py-6 px-3 flex flex-col gap-2">
-        {menuItems.map((item) => (
+      <nav className="flex-1 py-4 px-3 flex flex-col gap-1 overflow-y-auto overflow-x-hidden" aria-label="Menú principal">
+        {menuGroups.map((group) => {
+          const isOpen = openGroup === group.label;
+          const isActive = group.items.some(i => i.id === currentView);
+          return (
+            <div key={group.label} className="flex flex-col">
+              <button
+                onClick={() => handleGroupClick(group.label)}
+                className={categoryRowClass(isOpen, isActive)}
+                aria-expanded={isExpanded ? isOpen : undefined}
+                title={!isExpanded ? group.label : undefined}
+              >
+                <span className="material-symbols-outlined text-[24px] shrink-0">{group.icon}</span>
+                <span className={categoryLabelClass}>{group.label}</span>
+                {isExpanded && (
+                  <span className={`material-symbols-outlined text-[18px] ml-auto opacity-50 transition-transform ${isOpen ? 'rotate-180' : ''}`}>
+                    expand_more
+                  </span>
+                )}
+                {renderTooltip(group.label)}
+              </button>
+              {isExpanded && (
+                <div className={`grid transition-all duration-300 ease-in-out ${isOpen ? 'grid-rows-[1fr] opacity-100' : 'grid-rows-[0fr] opacity-0 pointer-events-none'}`} aria-hidden={!isOpen}>
+                  <div className="overflow-hidden">
+                    <div className="flex flex-col gap-0.5 ml-6 pl-3 my-1 border-l border-white/10">
+                      {group.items.map((item) => (
+                        <button
+                          key={item.id}
+                          onClick={() => onViewChange(item.id)}
+                          className={submenuItemClass(currentView === item.id)}
+                          tabIndex={isOpen ? 0 : -1}
+                        >
+                          <span className="material-symbols-outlined text-[18px] shrink-0">{item.icon}</span>
+                          <span className={submenuLabelClass}>{item.label}</span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+          );
+        })}
+
+        {/* Enlaces externos */}
+        <div className="flex flex-col">
           <button
-            key={item.id}
-            onClick={() => onViewChange(item.id)}
-            className={`flex items-center gap-4 px-3.5 py-3 rounded-xl transition-all group relative ${currentView === item.id
-              ? 'bg-primary-dark text-white shadow-lg shadow-black/30'
-              : 'text-slate-400 hover:text-white hover:bg-white/10'
-              }`}
+            onClick={() => handleGroupClick(EXTERNAL_GROUP_LABEL)}
+            className={categoryRowClass(openGroup === EXTERNAL_GROUP_LABEL, false)}
+            aria-expanded={isExpanded ? openGroup === EXTERNAL_GROUP_LABEL : undefined}
+            title={!isExpanded ? EXTERNAL_GROUP_LABEL : undefined}
           >
-            <span className="material-symbols-outlined text-[24px] shrink-0">{item.icon}</span>
-            <span className={`text-[11px] font-bold uppercase tracking-wider whitespace-nowrap transition-all duration-300 ${isExpanded ? 'opacity-100 translate-x-0' : 'opacity-0 -translate-x-4 pointer-events-none'
-              }`}>
-              {item.label}
-            </span>
-
-            {/* Tooltip fallback when collapsed */}
-            {!isExpanded && (
-              <div className="absolute left-16 bg-slate-800 text-white text-[10px] py-1 px-2 rounded opacity-0 group-hover:opacity-100 pointer-events-none transition-opacity whitespace-nowrap z-50 uppercase tracking-widest border border-white/10">
-                {item.label}
-              </div>
+            <span className="material-symbols-outlined text-[24px] shrink-0">apps</span>
+            <span className={categoryLabelClass}>{EXTERNAL_GROUP_LABEL}</span>
+            {isExpanded && (
+              <span className={`material-symbols-outlined text-[18px] ml-auto opacity-50 transition-transform ${openGroup === EXTERNAL_GROUP_LABEL ? 'rotate-180' : ''}`}>
+                expand_more
+              </span>
             )}
+            {renderTooltip(EXTERNAL_GROUP_LABEL)}
           </button>
-        ))}
-
-        {/* External Links */}
-        <div className="border-t border-white/10 my-2"></div>
-        <a
-          href="https://script.google.com/a/macros/munisurco.gob.pe/s/AKfycbxa_ovUDOm_O4fHRAITZff42qVNJFIXL0MM7fMeZUwfOP9Fr3hiw9Dx4K2IpkqdMXVK/exec"
-          target="_blank"
-          rel="noopener noreferrer"
-          className="flex items-center gap-4 px-3.5 py-3 rounded-xl transition-all group relative text-slate-400 hover:text-white hover:bg-white/10"
-        >
-          <span className="material-symbols-outlined text-[24px] shrink-0">videocam</span>
-          <span className={`text-[11px] font-bold uppercase tracking-wider whitespace-nowrap transition-all duration-300 ${isExpanded ? 'opacity-100 translate-x-0' : 'opacity-0 -translate-x-4 pointer-events-none'}`}>
-            Mapa de Cámaras
-          </span>
-          <span className="material-symbols-outlined text-[14px] ml-auto opacity-40">open_in_new</span>
-          {!isExpanded && (
-            <div className="absolute left-16 bg-slate-800 text-white text-[10px] py-1 px-2 rounded opacity-0 group-hover:opacity-100 pointer-events-none transition-opacity whitespace-nowrap z-50 uppercase tracking-widest border border-white/10">
-              Mapa de Cámaras
+          {isExpanded && (
+            <div className={`grid transition-all duration-300 ease-in-out ${openGroup === EXTERNAL_GROUP_LABEL ? 'grid-rows-[1fr] opacity-100' : 'grid-rows-[0fr] opacity-0 pointer-events-none'}`} aria-hidden={openGroup !== EXTERNAL_GROUP_LABEL}>
+              <div className="overflow-hidden">
+                <div className="flex flex-col gap-0.5 ml-6 pl-3 my-1 border-l border-white/10">
+                  {externalLinks.map((link) => (
+                    <a
+                      key={link.href}
+                      href={link.href}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className={submenuItemClass(false)}
+                      tabIndex={openGroup === EXTERNAL_GROUP_LABEL ? 0 : -1}
+                    >
+                      <span className="material-symbols-outlined text-[18px] shrink-0">{link.icon}</span>
+                      <span className={submenuLabelClass}>{link.label}</span>
+                      <span className="material-symbols-outlined text-[12px] ml-auto opacity-40 shrink-0">open_in_new</span>
+                    </a>
+                  ))}
+                </div>
+              </div>
             </div>
           )}
-        </a>
-        <a
-          href="https://script.google.com/a/macros/munisurco.gob.pe/s/AKfycbxmfgdAOeI5tE4o11UuHK6GQX8v8S9Jh5SG-vgtPghUnWLu2kDboUqcQMvhLKLKBwuswA/exec"
-          target="_blank"
-          rel="noopener noreferrer"
-          className="flex items-center gap-4 px-3.5 py-3 rounded-xl transition-all group relative text-slate-400 hover:text-white hover:bg-white/10"
-        >
-          <span className="material-symbols-outlined text-[24px] shrink-0">assignment</span>
-          <span className={`text-[11px] font-bold uppercase tracking-wider whitespace-nowrap transition-all duration-300 ${isExpanded ? 'opacity-100 translate-x-0' : 'opacity-0 -translate-x-4 pointer-events-none'}`}>
-            Documentación
-          </span>
-          <span className="material-symbols-outlined text-[14px] ml-auto opacity-40">open_in_new</span>
-          {!isExpanded && (
-            <div className="absolute left-16 bg-slate-800 text-white text-[10px] py-1 px-2 rounded opacity-0 group-hover:opacity-100 pointer-events-none transition-opacity whitespace-nowrap z-50 uppercase tracking-widest border border-white/10">
-              Documentación
-            </div>
-          )}
-        </a>
+        </div>
       </nav>
 
       {/* User / Footer */}
