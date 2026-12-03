@@ -941,7 +941,7 @@ function updateRetenSalida(data) {
  */
 function getMobileData() {
   const cache = CacheService.getScriptCache();
-  const cacheKey = 'MOBILE_DATA_V1';
+  const cacheKey = 'MOBILE_DATA_V2';
   const cached = _cacheGetLarge(cache, cacheKey);
   if (cached) {
     try { return JSON.parse(cached); } catch (e) { /* invalid cache */ }
@@ -1163,7 +1163,9 @@ function getMobileData() {
         for (let i = 1; i < extData.length; i++) {
           const row = extData[i];
           const name = String(row[nameIdx] || '').trim();
-          const estado = estadoIdx !== -1 ? String(row[estadoIdx] || '').trim().toUpperCase() : 'ACTIVO';
+          const estado = estadoIdx !== -1
+            ? String(row[estadoIdx] || '').trim().toUpperCase().replace(/^ESTADO\s*:\s*/, '').trim()
+            : 'ACTIVO';
           const funcion = funcionIdx !== -1 ? String(row[funcionIdx] || '').trim().toUpperCase() : '';
           
           // General personnel suggestions

@@ -38,9 +38,9 @@ const AutocompleteInput: React.FC<AutocompleteInputProps> = ({
       const matches = suggestions.filter(s =>
         String(s || '').toLowerCase().includes(search)
       );
-      setFiltered(matches.slice(0, 10));
+      setFiltered(matches);
     } else {
-      setFiltered(suggestions.slice(0, 20));
+      setFiltered(suggestions);
     }
   }, [value, suggestions]);
 
