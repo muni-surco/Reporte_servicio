@@ -941,7 +941,7 @@ function updateRetenSalida(data) {
  */
 function getMobileData() {
   const cache = CacheService.getScriptCache();
-  const cacheKey = 'MOBILE_DATA_V2';
+  const cacheKey = 'MOBILE_DATA_V3';
   const cached = _cacheGetLarge(cache, cacheKey);
   if (cached) {
     try { return JSON.parse(cached); } catch (e) { /* invalid cache */ }
@@ -1146,6 +1146,7 @@ function getMobileData() {
       const nameIdx = extHeaders.indexOf('apellidos_nombres');
       const estadoIdx = extHeaders.indexOf('estado');
       const funcionIdx = extHeaders.indexOf('funcion_actual');
+      const rolSistemaIdx = extHeaders.indexOf('rol_sistema');
       
       const allowedRoles = [
         'ANALISTA C4', 'ASISTENTE ADMINISTRATIVO', 'CHOFER', 'JEFE AREA', 
@@ -1153,12 +1154,6 @@ function getMobileData() {
         'PERMANENCIA', 'SERENO A PIE', 'SERENO GIR', 'SUPERVISOR', 
         'PERIODISTA', 'FISCALIZADOR', 'RESCATE', 'INSPECTOR DE TRANSITO'
       ];
-      const operatorRoles = [
-        'ANALISTA C4', 'OPERADOR C4', 'JEFE AREA', 'SUPERVISOR', 
-        'JEFE OPERACIONES', 'ASISTENTE ADMINISTRATIVO', 'PERMANENCIA',
-        'RESCATE'
-      ];
-      
       if (nameIdx !== -1) {
         for (let i = 1; i < extData.length; i++) {
           const row = extData[i];
@@ -1167,6 +1162,7 @@ function getMobileData() {
             ? String(row[estadoIdx] || '').trim().toUpperCase().replace(/^ESTADO\s*:\s*/, '').trim()
             : 'ACTIVO';
           const funcion = funcionIdx !== -1 ? String(row[funcionIdx] || '').trim().toUpperCase() : '';
+          const rolSistema = rolSistemaIdx !== -1 ? String(row[rolSistemaIdx] || '').trim().toUpperCase() : '';
           
           // General personnel suggestions
           if (name && estado === 'ACTIVO' && allowedRoles.includes(funcion)) {
@@ -1174,7 +1170,7 @@ function getMobileData() {
           }
           
           // Specific operator suggestions
-          if (name && estado === 'ACTIVO' && operatorRoles.includes(funcion)) {
+          if (name && estado === 'ACTIVO' && rolSistema === 'OPERADOR C4') {
             operatorsSet.add(name);
           }
           
