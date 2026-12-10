@@ -829,7 +829,9 @@ function rtdbSet(path, data) {
   try {
     const auth = _rtdbAuth();
     const secret = auth.useSecret ? auth.secret : '';
-    const url = RTDB_BASE + '/' + path + '.json' + (secret ? '?auth=' + encodeURIComponent(secret) : '');
+    // print=silent evita que RTDB devuelva el JSON recién escrito (eco): ahorra
+    // descarga en cada guardado. La respuesta pasa a ser 204 sin cuerpo.
+    const url = RTDB_BASE + '/' + path + '.json' + (secret ? '?auth=' + encodeURIComponent(secret) + '&print=silent' : '?print=silent');
     const options = {
       method: 'patch',
       headers: { 'Content-Type': 'application/json' },
@@ -845,7 +847,7 @@ function rtdbSet(path, data) {
     if (secret && (res0.getResponseCode() === 401 || res0.getResponseCode() === 403)) {
       _rtdbMarkSecretRejected(res0.getResponseCode());
       const token = _getRTDBToken();
-      res = UrlFetchApp.fetch(RTDB_BASE + '/' + path + '.json', {
+      res = UrlFetchApp.fetch(RTDB_BASE + '/' + path + '.json?print=silent', {
         method: 'patch',
         headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
         payload: JSON.stringify(data),
@@ -854,7 +856,7 @@ function rtdbSet(path, data) {
     }
 
     _fbWrites++;
-    if (res.getResponseCode() !== 200) {
+    if (res.getResponseCode() !== 200 && res.getResponseCode() !== 204) {
       const body = res.getContentText();
       if (res.getResponseCode() === 429 || _isQuotaExceeded(body)) {
         _rtdbMarkQuotaDown('escritura ' + path);
@@ -862,7 +864,8 @@ function rtdbSet(path, data) {
       }
       throw new Error('rtdbSet error (' + path + '): ' + body);
     }
-    return JSON.parse(res.getContentText());
+    const out = res.getContentText();
+    return out ? JSON.parse(out) : null;
   } catch (e) {
     if (_isQuotaExceeded(e)) {
       _rtdbMarkQuotaDown('escritura ' + path);
@@ -885,7 +888,8 @@ function rtdbPatchMulti(updates) {
   try {
     const auth = _rtdbAuth();
     const secret = auth.useSecret ? auth.secret : '';
-    const url = RTDB_BASE + '/.json' + (secret ? '?auth=' + encodeURIComponent(secret) : '');
+    // print=silent: sin eco del JSON escrito (204 sin cuerpo).
+    const url = RTDB_BASE + '/.json' + (secret ? '?auth=' + encodeURIComponent(secret) + '&print=silent' : '?print=silent');
     const options = {
       method: 'patch',
       headers: { 'Content-Type': 'application/json' },
@@ -902,7 +906,7 @@ function rtdbPatchMulti(updates) {
       // El secret no sirve: se reintenta con OAuth para no perder el guardado.
       _rtdbMarkSecretRejected(res.getResponseCode());
       const token = _getRTDBToken();
-      res = UrlFetchApp.fetch(RTDB_BASE + '/.json', {
+      res = UrlFetchApp.fetch(RTDB_BASE + '/.json?print=silent', {
         method: 'patch',
         headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
         payload: JSON.stringify(updates),
@@ -910,7 +914,7 @@ function rtdbPatchMulti(updates) {
       });
     }
     _fbWrites++;
-    if (res.getResponseCode() !== 200) {
+    if (res.getResponseCode() !== 200 && res.getResponseCode() !== 204) {
       const body = res.getContentText();
       if (res.getResponseCode() === 429 || _isQuotaExceeded(body)) {
         _rtdbMarkQuotaDown('escritura multiple');
@@ -918,7 +922,8 @@ function rtdbPatchMulti(updates) {
       }
       throw new Error('rtdbPatchMulti error: ' + body);
     }
-    return JSON.parse(res.getContentText() || 'null');
+    const out = res.getContentText();
+    return out ? JSON.parse(out) : null;
   } catch (e) {
     if (_isQuotaExceeded(e)) {
       _rtdbMarkQuotaDown('escritura multiple');
@@ -947,7 +952,7 @@ function rtdbSetAll(items) {
     const chunk = items.slice(start, start + CHUNK);
     const requests = chunk.map(item => {
       const req = {
-        url: baseUrl + item.path + '.json' + (secret ? '?auth=' + encodeURIComponent(secret) : ''),
+        url: baseUrl + item.path + '.json' + (secret ? '?auth=' + encodeURIComponent(secret) + '&print=silent' : '?print=silent'),
         method: 'patch',
         headers: { 'Content-Type': 'application/json' },
         payload: JSON.stringify(item.data),
@@ -976,7 +981,7 @@ function rtdbSetAll(items) {
           throw new Error('rtdbSetAll: secret rechazado (HTTP ' + code + ') en ' + chunk[i].path);
         }
       }
-      if (code !== 200) {
+      if (code !== 200 && code !== 204) {
         const body = responses[i].getContentText();
         if (code === 429 || _isQuotaExceeded(body)) {
           _rtdbMarkQuotaDown('escritura multiple');
@@ -984,7 +989,8 @@ function rtdbSetAll(items) {
         }
         throw new Error('rtdbSetAll error en ' + chunk[i].path + ': ' + body);
       }
-      results.push(JSON.parse(responses[i].getContentText()));
+      const out = responses[i].getContentText();
+      results.push(out ? JSON.parse(out) : null);
     }
   }
 
