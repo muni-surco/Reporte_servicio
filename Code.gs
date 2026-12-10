@@ -1804,6 +1804,7 @@ function _inheritLockedStatuses(allUnits, dateStr, shift, sectorStorage, timeZon
  */
 function checkShiftTimestamp(dateStr, shift) {
   const updatedAt = rtdbGet('_meta/units/' + dateStr + '_' + shift + '/updatedAt');
+  _fbLogUsage();
   return { updatedAt: updatedAt || null };
 }
 
@@ -1819,7 +1820,7 @@ function checkShiftTimestamp(dateStr, shift) {
 function getChangedUnits(dateStr, shift, sinceTimestamp) {
   const metaPath = '_meta/units/' + dateStr + '_' + shift + '/modified_units';
   const data = rtdbGet(metaPath);
-  if (!data || typeof data !== 'object') return [];
+  if (!data || typeof data !== 'object') { _fbLogUsage(); return []; }
   const result = [];
   const since = sinceTimestamp ? new Date(sinceTimestamp).getTime() : 0;
   for (const unitId in data) {
@@ -1831,6 +1832,7 @@ function getChangedUnits(dateStr, shift, sinceTimestamp) {
       result.push({ unitId: unitId, sector: entry.sector || '', updatedAt: entry.updatedAt || '' });
     }
   }
+  _fbLogUsage();
   return result;
 }
 
@@ -1857,6 +1859,7 @@ function getUnitsByIds(dateStr, shift, unitIds) {
       out.push(unit);
     }
   }
+  _fbLogUsage();
   return out;
 }
 

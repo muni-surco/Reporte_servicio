@@ -11,6 +11,25 @@ const FIRESTORE_BASE = 'https://firestore.googleapis.com/v1/projects';
 // --- Firebase usage counters (reset per script execution) ---
 var _fbReads = 0;
 var _fbWrites = 0;
+// Bandwidth descargada de RTDB en esta ejecucion (solo GET). `text.length` es
+// una aproximacion a bytes: sirve para comparar paths entre si y detectar los
+// que dominan el consumo mensual.
+var _fbBytes = 0;
+var _fbByPath = {};
+var _fbReqCount = 0;
+
+function _fbAccountRead(path, bytes) {
+  var n = Number(bytes) || 0;
+  _fbReqCount++;
+  _fbBytes += n;
+  _fbByPath[path] = (_fbByPath[path] || 0) + n;
+}
+
+function _fbTopPaths(limit) {
+  var keys = Object.keys(_fbByPath);
+  keys.sort(function (a, b) { return _fbByPath[b] - _fbByPath[a]; });
+  return keys.slice(0, limit || 6).map(function (k) { return k + '=' + _fbByPath[k]; }).join(' | ');
+}
 
 function _fbLogUsage() {
   let origen = '?';
@@ -23,10 +42,13 @@ function _fbLogUsage() {
     }
   } catch (e) { /* ignore */ }
   console.log('[FIREBASE_USAGE] reads=' + _fbReads + ' writes=' + _fbWrites + ' auth=' + origen + ' modo=' + modo);
+  if (_fbReqCount > 0) {
+    console.log('[RTDB_SUMMARY] req=' + _fbReqCount + ' bytes=' + _fbBytes + ' top=' + _fbTopPaths(6));
+  }
 }
 
 function getFirebaseUsage() {
-  return { reads: _fbReads, writes: _fbWrites };
+  return { reads: _fbReads, writes: _fbWrites, bytes: _fbBytes, requests: _fbReqCount, byPath: _fbByPath };
 }
 
 // --- Cortacircuitos de cuota RTDB -----------------------------------------
@@ -712,10 +734,13 @@ function rtdbGet(path) {
     }
 
     _fbReads++;
-    try { console.log('[RTDB_READ] path=' + path + ' bytes=' + (res.getContentText() || '').length); } catch (e) {}
-    if (res.getResponseCode() === 404 || !res.getContentText() || res.getContentText() === 'null') return null;
+    var respText = '';
+    try { respText = res.getContentText() || ''; } catch (eText) { respText = ''; }
+    _fbAccountRead(path, respText.length);
+    try { console.log('[RTDB_READ] path=' + path + ' bytes=' + respText.length); } catch (e) {}
+    if (res.getResponseCode() === 404 || !respText || respText === 'null') return null;
     if (res.getResponseCode() !== 200) {
-      const body = res.getContentText();
+      const body = respText;
       // Don't crash the whole app on quota exhaustion: treat as "no data"
       // so callers can fall back to cache/sheets.
       if (res.getResponseCode() === 429 || _isQuotaExceeded(body)) {
@@ -724,7 +749,7 @@ function rtdbGet(path) {
       }
       throw new Error('rtdbGet error (' + path + '): ' + body);
     }
-    return JSON.parse(res.getContentText());
+    return JSON.parse(respText);
   } catch (e) {
     if (_isQuotaExceeded(e)) {
       _rtdbMarkQuotaDown('lectura ' + path);
@@ -774,6 +799,7 @@ function rtdbGetAll(paths) {
       _fbReads++;
       const code = responses[i].getResponseCode();
       const text = responses[i].getContentText();
+      _fbAccountRead(chunk[i], (text || '').length);
       try { console.log('[RTDB_READ] path=' + chunk[i] + ' code=' + code + ' bytes=' + (text || '').length); } catch (e) {}
       if (code === 404 || !text || text === 'null') {
         results[start + i] = null;
