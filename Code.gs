@@ -513,10 +513,34 @@ function getShiftData(dateStr, shift, sector, lastShiftTimestamp) {
 }
 
 /**
+ * Índice mensual compacto: una entrada por unidad con solo los campos que usa
+ * el calendario de patrullaje. Evita bajar los 93 turnos completos del mes
+ * (~37 MB) cada vez que se genera el reporte.
+ */
+function _monthlyIndexKey(dateStr, shift, unitId) {
+  const ym = String(dateStr || '').substring(0, 7);
+  const d = String(dateStr || '').substring(0, 10);
+  const s = String(shift || '').trim();
+  const uid = _sanitizeRtdbKey(String(unitId || '').trim());
+  if (!ym || !d || !s || !uid) return '';
+  return 'monthly_index/' + ym + '/' + d + '_' + s + '/' + uid;
+}
+
+function _monthlyIndexEntry(unit, sectorStorage) {
+  const u = unit || {};
+  return {
+    id: String(u.id || ''),
+    type: String(u.type || ''),
+    status: String(u.status || ''),
+    sector: String(toDisplaySector(sectorStorage || u.sector || ''))
+  };
+}
+
+/**
  * Monthly patrol-calendar data: reads all units for every date_SHIFT of a whole
- * month from RTDB in parallel (rtdbGetAll) and returns a compact structure.
- * It also includes the fleet reference (DATA) so every mobile unit can be listed
- * even if it had no records in the month.
+ * month (from the compact monthly_index, or from RTDB the first time) and
+ * returns a compact structure. It also includes the fleet reference (DATA) so
+ * every mobile unit can be listed even if it had no records in the month.
  * @param {string} yearMonth — 'YYYY-MM' (mes a reportar)
  * @returns {object} { yearMonth, daysInMonth, fleet, refs }
  */
@@ -550,36 +574,85 @@ function getMonthlyShiftData(yearMonth) {
     ['MAÑANA', 'TARDE', 'NOCHE'].forEach(s => keys.push(ds + '_' + s));
   }
 
-  // usa rtdbGetAll si Firebase.gs la expone; si no, la copia local
-  // (_rtdbGetAllFallback) evita "ReferenceError: rtdbGetAll is not defined"
-  const raw = ((typeof rtdbGetAll === 'function') ? rtdbGetAll : _rtdbGetAllFallback)(keys.map(k => 'units/' + k));
+  // Índice compacto del mes. Se construye una vez (lectura completa, mismo
+  // costo que el método anterior) y desde entonces updateUnit y
+  // _inheritLockedStatuses lo mantienen al día en sus PATCH existentes.
+  const indexRoot = 'monthly_index/' + yearMonth;
+  let indexData = null;
+  try { indexData = rtdbGet(indexRoot); } catch (eIdx) { indexData = null; }
+  const indexReady = !!(indexData && indexData.__meta && indexData.__meta.complete);
   const refs = [];
-  for (let i = 0; i < keys.length; i++) {
-    const data = raw[i];
-    if (!data) continue; // 404 / sin datos ese turno
-    const units = [];
-    Object.values(data).forEach(val => {
-      if (val && typeof val === 'object') {
+  if (indexReady) {
+    for (let i = 0; i < keys.length; i++) {
+      const shiftKey = keys[i];
+      const bucket = indexData[shiftKey];
+      if (!bucket || typeof bucket !== 'object') continue;
+      const units = [];
+      Object.keys(bucket).forEach(uid => {
+        if (uid === '__meta') return;
+        const e = bucket[uid];
+        if (!e || typeof e !== 'object') return;
+        units.push({
+          id: String(e.id || ''),
+          type: String(e.type || ''),
+          status: String(e.status || ''),
+          sector: String(e.sector || '')
+        });
+      });
+      refs.push({
+        date: shiftKey.substring(0, 10),
+        shift: shiftKey.substring(11),
+        units: units
+      });
+    }
+    console.log('[getMonthlyShiftData] índice mensual usado — refs=' + refs.length);
+  } else {
+    // Sin índice (primer reporte del mes): lectura completa y construcción.
+    // usa rtdbGetAll si Firebase.gs la expone; si no, la copia local
+    // (_rtdbGetAllFallback) evita "ReferenceError: rtdbGetAll is not defined"
+    const raw = ((typeof rtdbGetAll === 'function') ? rtdbGetAll : _rtdbGetAllFallback)(keys.map(k => 'units/' + k));
+    const idxUpdates = {};
+    for (let i = 0; i < keys.length; i++) {
+      const data = raw[i];
+      if (!data) continue; // 404 / sin datos ese turno
+      const shiftKey = keys[i];
+      const units = [];
+      const addUnit = function (u, fallbackKey) {
+        if (!u || typeof u !== 'object') return;
+        units.push(u);
+        const idxKey = _monthlyIndexKey(shiftKey.substring(0, 10), shiftKey.substring(11), u.unit_id || fallbackKey);
+        if (idxKey) idxUpdates[idxKey] = _monthlyIndexEntry(u, u.sector || '');
+      };
+      Object.keys(data).forEach(key => {
+        const val = data[key];
+        if (!val || typeof val !== 'object') return;
         if (val.id !== undefined) {
-          units.push(val);
+          addUnit(val, key);
         } else {
-          Object.values(val).forEach(u => {
-            if (u && typeof u === 'object') units.push(u);
+          Object.keys(val).forEach(uk => {
+            const u = val[uk];
+            if (u && typeof u === 'object') addUnit(u, uk);
           });
         }
-      }
-    });
-    const shiftKey = keys[i];
-    refs.push({
-      date: shiftKey.substring(0, 10),
-      shift: shiftKey.substring(11),
-      units: units.map(u => ({
-        id: String(u.id || ''),
-        type: String(u.type || ''),
-        status: String(u.status || ''),
-        sector: String(toDisplaySector(u.sector || ''))
-      }))
-    });
+      });
+      refs.push({
+        date: shiftKey.substring(0, 10),
+        shift: shiftKey.substring(11),
+        units: units.map(u => ({
+          id: String(u.id || ''),
+          type: String(u.type || ''),
+          status: String(u.status || ''),
+          sector: String(toDisplaySector(u.sector || ''))
+        }))
+      });
+    }
+    idxUpdates[indexRoot + '/__meta'] = { complete: true, builtAt: new Date().toISOString() };
+    try {
+      rtdbPatchMulti(idxUpdates);
+      console.log('[getMonthlyShiftData] índice mensual construido — entradas=' + (Object.keys(idxUpdates).length - 1));
+    } catch (eBuild) {
+      console.warn('[getMonthlyShiftData] no se pudo guardar el índice mensual: ' + (eBuild && eBuild.message));
+    }
   }
 
   // Flota de referencia (hoja DATA) para listar TODAS las unidades móviles
@@ -1752,6 +1825,8 @@ function _inheritLockedStatuses(allUnits, dateStr, shift, sectorStorage, timeZon
             };
             updates['_meta/units/' + dateStr + '_' + shift + '/updatedAt'] = timestamp;
             updates['_meta/units/' + dateStr + '_' + shift + '/' + curSectorStorage + '/updatedAt'] = timestamp;
+            var curMonthlyIdx = _monthlyIndexKey(dateStr, shift, cur.unit_id);
+            if (curMonthlyIdx) updates[curMonthlyIdx] = _monthlyIndexEntry(cur, curSectorStorage);
             hasUpdates = true;
           }
         }
@@ -1800,6 +1875,8 @@ function _inheritLockedStatuses(allUnits, dateStr, shift, sectorStorage, timeZon
         };
         updates['_meta/units/' + dateStr + '_' + shift + '/updatedAt'] = timestamp;
         updates['_meta/units/' + dateStr + '_' + shift + '/' + inhSectorStorage + '/updatedAt'] = timestamp;
+        var inhMonthlyIdx = _monthlyIndexKey(dateStr, shift, uid);
+        if (inhMonthlyIdx) updates[inhMonthlyIdx] = _monthlyIndexEntry(updates[inhPath], inhSectorStorage);
         hasUpdates = true;
       }
     }
@@ -2334,6 +2411,8 @@ function resyncSheetsToRtdb(dateStr, shift) {
       };
       updates['_meta/units/' + dateStr + '_' + shift + '/updatedAt'] = timestamp;
       updates['_meta/units/' + dateStr + '_' + shift + '/' + cleanSector + '/updatedAt'] = timestamp;
+      const resyncIdxKey = _monthlyIndexKey(dateStr, shift, unitId);
+      if (resyncIdxKey) updates[resyncIdxKey] = _monthlyIndexEntry(updates[p], cleanSector);
       if (String(u.kmEnd || '') && String(u.kmEnd) !== '0') {
         const sid = String(u.id || '').trim().toUpperCase().replace(/[^A-Z0-9-]/g, '');
         if (sid) updates['latest_km/' + sid] = { kmEnd: u.kmEnd, updatedAt: timestamp };
@@ -2888,6 +2967,10 @@ function updateUnit(dateStr, shift, settings, unit) {
     sector: targetSector,
     updatedAt: timestamp
   };
+  // Índice mensual compacto para el calendario de patrullaje: viaja en el mismo
+  // PATCH, sin peticiones extra.
+  const monthlyIdxKey = _monthlyIndexKey(dateStr, shift, unit_id);
+  if (monthlyIdxKey) updates[monthlyIdxKey] = _monthlyIndexEntry(data, targetSector);
 
   if (unit.id && unit.kmEnd && unit.kmEnd !== '0') {
     const searchId = String(unit.id).trim().toUpperCase().replace(/[^A-Z0-9-]/g, '');
@@ -3735,6 +3818,8 @@ function migrateFirestoreToRTDB() {
         const sectorKey = toStorageSector(u.sector);
         const path = 'units/' + u.date + '_' + u.shift + '/' + sectorKey + '/' + u.unit_id;
         rtdbSet(path, u);
+        const idxKey = _monthlyIndexKey(u.date, u.shift, u.unit_id);
+        if (idxKey) rtdbSet(idxKey, _monthlyIndexEntry(u, sectorKey));
         totalUnits++;
       }
     }
