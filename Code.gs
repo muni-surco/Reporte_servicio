@@ -680,7 +680,9 @@ function getSectorData(dateStr, shift, sector, lastUpdatedAt) {
     // 2. Units — try cache first
     const cache = CacheService.getScriptCache();
     const cacheKey = 'UNITS_' + dateStr + '_' + shift + '_' + targetSectorStorage;
-    const cached = cache.get(cacheKey);
+    // Un sector con unidades pesadas puede superar los 100 KB por clave: se lee
+    // con el helper troceado, si no `cache.get` devolvía null y nunca había hit.
+    const cached = _cacheGetLarge(cache, cacheKey);
     if (cached) {
       try {
         const entry = JSON.parse(cached);
@@ -714,27 +716,46 @@ function getSectorData(dateStr, shift, sector, lastUpdatedAt) {
     }
 
     if (!fromFirebase && !rtdbFailed) {
-      try {
-        const flatData = rtdbGet('units/' + dateStr + '_' + shift);
-        if (flatData) {
-          const fbUnits = [];
-          Object.values(flatData).forEach(val => {
-            if (val && typeof val === 'object') {
-              if (val.id !== undefined) {
-                fbUnits.push(val);
-              } else {
-                Object.values(val).forEach(u => {
-                  if (u && typeof u === 'object') fbUnits.push(u);
-                });
-              }
+      // Fallback a estructura plana (turnos legacy): unidades colgando
+      // directamente de `units/{date}_{shift}`. Antes se bajaba el turno
+      // completo (~397 KB) en CADA sector vacío; ahora se sondea el layout una
+      // sola vez por turno y se recuerda, de modo que el turno completo se lee
+      // como máximo una vez por ventana de caché.
+      const layoutKey = 'LAYOUT_' + dateStr + '_' + shift;
+      const layout = _cacheGetLarge(cache, layoutKey);
+      if (layout !== 'nested') {
+        try {
+          const flatData = rtdbGet('units/' + dateStr + '_' + shift);
+          let detected = 'nested';
+          // Turno sin datos todavía: re-sondear pronto por si se llena después.
+          let layoutTtl = isPastDate ? 21600 : 900;
+          if (flatData) {
+            const vals = Object.values(flatData);
+            const hasDirectUnits = vals.some(v => v && typeof v === 'object' && v.id !== undefined);
+            detected = hasDirectUnits ? 'flat' : 'nested';
+            layoutTtl = isPastDate ? 21600 : Math.max(unitsTtl, 3600);
+            if (hasDirectUnits) {
+              const fbUnits = [];
+              vals.forEach(val => {
+                if (val && typeof val === 'object') {
+                  if (val.id !== undefined) {
+                    fbUnits.push(val);
+                  } else {
+                    Object.values(val).forEach(u => {
+                      if (u && typeof u === 'object') fbUnits.push(u);
+                    });
+                  }
+                }
+              });
+              allUnits = fbUnits.filter(u => u.sector === targetSectorStorage).map(u => _toUnitData(u));
+              fromFirebase = true;
             }
-          });
-          allUnits = fbUnits.filter(u => u.sector === targetSectorStorage).map(u => _toUnitData(u));
-          fromFirebase = true;
+          }
+          _cachePutLarge(cache, layoutKey, detected, layoutTtl);
+        } catch (e) {
+          console.warn('[getSectorData] flat RTDB read failed:', e && e.message);
+          rtdbFailed = true;
         }
-      } catch (e) {
-        console.warn('[getSectorData] flat RTDB read failed:', e && e.message);
-        rtdbFailed = true;
       }
     }
 
@@ -756,8 +777,11 @@ function getSectorData(dateStr, shift, sector, lastUpdatedAt) {
       } catch (e) { console.warn('[getSectorData] inherit failed:', e && e.message); }
     }
 
-    if (allUnits && allUnits.length > 0) {
-      _cachePutSafe(cache, cacheKey, JSON.stringify({ units: allUnits, updatedAt: meta ? meta.updatedAt : null }), unitsTtl);
+    // Cachear también el resultado vacío (cuando hay meta): antes un sector sin
+    // unidades se reconsultaba en cada carga. El updatedAt guardado hace que el
+    // meta invalide la entrada en cuanto se guarde la primera unidad.
+    if (!rtdbFailed && (allUnits.length > 0 || !!meta)) {
+      _cachePutLarge(cache, cacheKey, JSON.stringify({ units: allUnits, updatedAt: meta ? meta.updatedAt : null }), unitsTtl);
     }
     console.log('[getSectorData] OK — units=' + allUnits.length + ' src=' + (fromFirebase ? 'firebase' : (rtdbFailed ? 'sheet-fallback' : 'empty')));
     _fbLogUsage();
@@ -2931,7 +2955,7 @@ function updateUnit(dateStr, shift, settings, unit) {
     try {
       const cache2 = CacheService.getScriptCache();
       _cacheRemoveLarge(cache2, 'UNITS_' + dateStr + '_' + shift);
-      cache2.remove('UNITS_' + dateStr + '_' + shift + '_' + targetSector);
+      _cacheRemoveLarge(cache2, 'UNITS_' + dateStr + '_' + shift + '_' + targetSector);
       _cacheRemoveLarge(cache2, 'SHEET_UNITS_' + dateStr + '_' + shift);
     } catch (c) {}
     _fbLogUsage();
@@ -2957,7 +2981,7 @@ function updateUnit(dateStr, shift, settings, unit) {
 
   const cache = CacheService.getScriptCache();
   _cacheRemoveLarge(cache, 'UNITS_' + dateStr + '_' + shift);
-  cache.remove('UNITS_' + dateStr + '_' + shift + '_' + targetSector);
+  _cacheRemoveLarge(cache, 'UNITS_' + dateStr + '_' + shift + '_' + targetSector);
   _cacheRemoveLarge(cache, 'SHEET_UNITS_' + dateStr + '_' + shift);
   if (prevShiftInfo) {
     try { _cacheRemoveLarge(cache, 'UNITS_' + prevShiftInfo.date + '_' + prevShiftInfo.shift); } catch (e) {}
@@ -3036,7 +3060,7 @@ function setUnitAvailability(dateStr, shift, sector, unitId, disponible, session
 
     const cache = CacheService.getScriptCache();
     _cacheRemoveLarge(cache, 'UNITS_' + date + '_' + turno);
-    cache.remove('UNITS_' + date + '_' + turno + '_' + storageSector);
+    _cacheRemoveLarge(cache, 'UNITS_' + date + '_' + turno + '_' + storageSector);
     _cacheRemoveLarge(cache, 'SHEET_UNITS_' + date + '_' + turno);
     _fbLogUsage();
     return { success: true, disponible: value, auth: _authInfo() };
