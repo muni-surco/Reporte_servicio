@@ -410,12 +410,16 @@ function getShiftData(dateStr, shift, sector, lastShiftTimestamp) {
   try {
     console.log('[getShiftData] START — dateStr=' + dateStr + ' shift=' + shift);
     
-    // 0. Conditional Check
-    let meta = null;
+    // 0. Conditional Check — se lee solo la hoja updatedAt (~30 B) y no el nodo
+    // meta completo: `modified_units` crece con cada unidad modificada y llegó a
+    // pesar ~36 KB, que se descargaban en cada carga solo para comparar un
+    // timestamp.
+    let metaUpdatedAt = null;
     try {
-      meta = rtdbGet('_meta/units/' + dateStr + '_' + shift);
-    } catch (e) { meta = null; }
-    if (lastShiftTimestamp && meta && meta.updatedAt === lastShiftTimestamp) {
+      metaUpdatedAt = rtdbGet('_meta/units/' + dateStr + '_' + shift + '/updatedAt');
+    } catch (e) { metaUpdatedAt = null; }
+    if (lastShiftTimestamp && metaUpdatedAt && metaUpdatedAt === lastShiftTimestamp) {
+      _fbLogUsage();
       return { noChanges: true };
     }
 
@@ -423,8 +427,11 @@ function getShiftData(dateStr, shift, sector, lastShiftTimestamp) {
     const timeZone = ss.getSpreadsheetTimeZone();
     const todayStr = Utilities.formatDate(new Date(), timeZone, 'yyyy-MM-dd');
     const isPastDate = String(dateStr || '') < todayStr;
-    // Fechas pasadas son inmutables: cache largo. Fecha actual: cache corto.
-    const unitsTtl = isPastDate ? 21600 : 300;
+    // Fechas pasadas son inmutables: cache largo. Fecha actual: 1 h. El snapshot
+    // guarda el updatedAt del turno y solo se sirve si coincide con el meta, así
+    // que un TTL más largo no muestra datos viejos: evita redescargar los ~360 KB
+    // del turno en cada apertura de la app.
+    const unitsTtl = isPastDate ? 21600 : 3600;
 
     // 1. Settings
     const settingsResult = _loadSettings(dateStr, shift, sector, timeZone);
@@ -445,13 +452,13 @@ function getShiftData(dateStr, shift, sector, lastShiftTimestamp) {
         const cachedUnits = Array.isArray(entry) ? entry : (entry.units || []);
         const cachedUpdatedAt = Array.isArray(entry) ? null : entry.updatedAt;
         // Si el meta no se pudo leer (cuota agotada) la cache es el mejor dato disponible.
-        const snapshotFresh = !!cachedUpdatedAt && (!meta || cachedUpdatedAt === meta.updatedAt);
+        const snapshotFresh = !!cachedUpdatedAt && (!metaUpdatedAt || cachedUpdatedAt === metaUpdatedAt);
         // Entrada antigua (array plano) o turno sin meta: solo para la primera carga.
         const legacyUsable = !cachedUpdatedAt && !lastShiftTimestamp;
         if (snapshotFresh || legacyUsable) {
           console.log('[getShiftData] CACHE HIT — units=' + cachedUnits.length + ' fresh=' + snapshotFresh);
           _fbLogUsage();
-          return { settings: shiftSettings, allSectorSettings: allSectorSettings, units: cachedUnits, updatedAt: cachedUpdatedAt || (meta ? meta.updatedAt : null) };
+          return { settings: shiftSettings, allSectorSettings: allSectorSettings, units: cachedUnits, updatedAt: cachedUpdatedAt || metaUpdatedAt || null };
         }
       } catch (e) { /* invalid cache, fall through */ }
     }
@@ -502,10 +509,10 @@ function getShiftData(dateStr, shift, sector, lastShiftTimestamp) {
     // para evitar consumo excesivo de cuota UrlFetch (un rtdbSet por unidad).
     // El índice se construye de forma diferida al guardar (updateUnit).
 
-    _cachePutLarge(cache, cacheKey, JSON.stringify({ units: allUnits, updatedAt: meta ? meta.updatedAt : null }), unitsTtl);
+    _cachePutLarge(cache, cacheKey, JSON.stringify({ units: allUnits, updatedAt: metaUpdatedAt || null }), unitsTtl);
     console.log('[getShiftData] OK — units=' + allUnits.length + ' src=' + (fromFirebase ? 'firebase' : 'sheets'));
     _fbLogUsage();
-    return { settings: shiftSettings, allSectorSettings: allSectorSettings, units: allUnits, updatedAt: meta ? meta.updatedAt : null, auth: _authInfo() };
+    return { settings: shiftSettings, allSectorSettings: allSectorSettings, units: allUnits, updatedAt: metaUpdatedAt || null, auth: _authInfo() };
   } catch (err) {
     console.error('[getShiftData] ERROR', err);
     throw err;
@@ -534,6 +541,17 @@ function _monthlyIndexEntry(unit, sectorStorage) {
     status: String(u.status || ''),
     sector: String(toDisplaySector(sectorStorage || u.sector || ''))
   };
+}
+
+/**
+ * Marca el mes del índice mensual como modificado, dentro del mismo PATCH que
+ * escribe la entrada. getMonthlyShiftData puede comparar este valor con el que
+ * cacheó y así invalidar su caché sin releer el mes completo (~1,4 MB).
+ */
+function _monthlyIndexTouch(updates, dateStr, timestamp) {
+  const ym = String(dateStr || '').substring(0, 7);
+  if (!updates || !ym) return;
+  updates['monthly_index/' + ym + '/__meta/updatedAt'] = timestamp;
 }
 
 /**
@@ -646,7 +664,8 @@ function getMonthlyShiftData(yearMonth) {
         }))
       });
     }
-    idxUpdates[indexRoot + '/__meta'] = { complete: true, builtAt: new Date().toISOString() };
+    const builtAt = new Date().toISOString();
+    idxUpdates[indexRoot + '/__meta'] = { complete: true, builtAt: builtAt, updatedAt: builtAt };
     try {
       rtdbPatchMulti(idxUpdates);
       console.log('[getMonthlyShiftData] índice mensual construido — entradas=' + (Object.keys(idxUpdates).length - 1));
@@ -730,7 +749,7 @@ function getSectorData(dateStr, shift, sector, lastUpdatedAt) {
     const timeZone = ss.getSpreadsheetTimeZone();
     const todayStr = Utilities.formatDate(new Date(), timeZone, 'yyyy-MM-dd');
     const isPastDate = String(dateStr || '') < todayStr;
-    const unitsTtl = isPastDate ? 21600 : 300;
+    const unitsTtl = isPastDate ? 21600 : 3600;
     const targetSectorStorage = toStorageSector(sector);
 
     // 0. Conditional Check (never let an RTDB failure abort the whole call)
@@ -742,6 +761,7 @@ function getSectorData(dateStr, shift, sector, lastUpdatedAt) {
       meta = null;
     }
     if (lastUpdatedAt && meta && meta.updatedAt === lastUpdatedAt) {
+      _fbLogUsage();
       return { noChanges: true };
     }
 
@@ -1883,6 +1903,7 @@ function _inheritLockedStatuses(allUnits, dateStr, shift, sectorStorage, timeZon
 
     if (hasUpdates) {
       try {
+        _monthlyIndexTouch(updates, dateStr, timestamp);
         rtdbPatchMulti(updates);
       } catch (ePersist) {
         console.error('[inheritLockedStatuses] persist failed:', ePersist && ePersist.message);
@@ -2422,6 +2443,7 @@ function resyncSheetsToRtdb(dateStr, shift) {
 
     if (!written) return { ok: false, escrito: 0, motivo: 'Sin unidades leidas para ' + dateStr + '_' + shift };
 
+    _monthlyIndexTouch(updates, dateStr, timestamp);
     const res = rtdbPatchMulti(updates);
     return { ok: true, escrito: written, res: res };
   } catch (e) {
@@ -2970,7 +2992,10 @@ function updateUnit(dateStr, shift, settings, unit) {
   // Índice mensual compacto para el calendario de patrullaje: viaja en el mismo
   // PATCH, sin peticiones extra.
   const monthlyIdxKey = _monthlyIndexKey(dateStr, shift, unit_id);
-  if (monthlyIdxKey) updates[monthlyIdxKey] = _monthlyIndexEntry(data, targetSector);
+  if (monthlyIdxKey) {
+    updates[monthlyIdxKey] = _monthlyIndexEntry(data, targetSector);
+    _monthlyIndexTouch(updates, dateStr, timestamp);
+  }
 
   if (unit.id && unit.kmEnd && unit.kmEnd !== '0') {
     const searchId = String(unit.id).trim().toUpperCase().replace(/[^A-Z0-9-]/g, '');
@@ -3810,6 +3835,7 @@ function migrateFirestoreToRTDB() {
   }
 
   // Units
+  const monthsTouched = {};
   try {
     const units = fbQuery('units', []);
     for (let i = 0; i < units.length; i++) {
@@ -3819,7 +3845,10 @@ function migrateFirestoreToRTDB() {
         const path = 'units/' + u.date + '_' + u.shift + '/' + sectorKey + '/' + u.unit_id;
         rtdbSet(path, u);
         const idxKey = _monthlyIndexKey(u.date, u.shift, u.unit_id);
-        if (idxKey) rtdbSet(idxKey, _monthlyIndexEntry(u, sectorKey));
+        if (idxKey) {
+          rtdbSet(idxKey, _monthlyIndexEntry(u, sectorKey));
+          monthsTouched[String(u.date).substring(0, 7)] = true;
+        }
         totalUnits++;
       }
     }
@@ -3827,6 +3856,12 @@ function migrateFirestoreToRTDB() {
   } catch (e) {
     console.error('[migrateFirestoreToRTDB] ERROR reading units:', e);
   }
+
+  // Un solo toque por mes para que el calendario invalide su caché.
+  const touchedAt = new Date().toISOString();
+  Object.keys(monthsTouched).forEach(function (ym) {
+    try { rtdbSet('monthly_index/' + ym + '/__meta/updatedAt', touchedAt); } catch (e) { /* ignore */ }
+  });
 
   console.log('[migrateFirestoreToRTDB] DONE — shifts=' + totalShifts + ' units=' + totalUnits);
   return { success: true, shifts: totalShifts, units: totalUnits };
