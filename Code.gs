@@ -159,6 +159,54 @@ function _cacheRemoveLarge(cache, key) {
 }
 
 /**
+ * Parchea un snapshot UNITS_* cacheado sin borrarlo: aplica `mutator(units)`
+ * y vuelve a guardarlo con el nuevo updatedAt. Así, tras un guardado, el
+ * siguiente lector no tiene que re-descargar el turno/sector completo desde
+ * RTDB solo porque cambió 1 unidad.
+ *
+ * Seguridad: el read-modify-write va bajo LockService (salvo que el caller ya
+ * tenga el lock, skipLock=true) para que dos guardados concurrentes no se
+ * pisen y el snapshot avance a un updatedAt que no refleja su contenido.
+ * Devuelve false si no había snapshot utilizable (el caller debe borrar la
+ * caché como fallback, comportamiento anterior).
+ */
+function _mutateUnitsCache(cache, key, updatedAt, ttlSeconds, mutator, skipLock) {
+  var lock = null;
+  try {
+    if (!skipLock) {
+      lock = LockService.getScriptLock();
+      if (!lock.tryLock(3000)) return false;
+    }
+    try {
+      var raw = _cacheGetLarge(cache, key);
+      if (!raw) return false;
+      var entry = JSON.parse(raw);
+      if (!entry || Array.isArray(entry) || entry.updatedAt == null) return false;
+      var units = Array.isArray(entry.units) ? entry.units : [];
+      if (mutator(units) === false) return false;
+      return _cachePutLarge(cache, key, JSON.stringify({ units: units, updatedAt: updatedAt }), ttlSeconds);
+    } finally {
+      if (lock) { try { lock.releaseLock(); } catch (eRel) { /* ignore */ } }
+    }
+  } catch (e) {
+    try { console.warn('[_mutateUnitsCache] skip ' + key + ': ' + e); } catch (e2) { /* ignore */ }
+    return false;
+  }
+}
+
+function _patchUnitsCache(cache, key, unit, updatedAt, ttlSeconds, skipLock) {
+  return _mutateUnitsCache(cache, key, updatedAt, ttlSeconds, function (units) {
+    var uid = String((unit && unit.unit_id) || '');
+    if (!uid) return false;
+    for (var i = 0; i < units.length; i++) {
+      if (String(units[i].unit_id || '') === uid) { units[i] = unit; return true; }
+    }
+    units.push(unit);
+    return true;
+  }, skipLock);
+}
+
+/**
  * INITIAL SETUP: Creates the database structure for historical persistence.
  * Run this function once from the GAS editor.
  */
@@ -460,6 +508,27 @@ function getShiftData(dateStr, shift, sector, lastShiftTimestamp) {
           _fbLogUsage();
           return { settings: shiftSettings, allSectorSettings: allSectorSettings, units: cachedUnits, updatedAt: cachedUpdatedAt || metaUpdatedAt || null };
         }
+        // Delta desde snapshot: el meta cambió pero la caché tiene una foto
+        // anterior; fusionar solo las unidades modificadas (modified_units)
+        // en vez de re-descargar el turno completo (~360 KB).
+        if (cachedUpdatedAt && metaUpdatedAt && cachedUpdatedAt !== metaUpdatedAt) {
+          var deltaShift = _tryDeltaUnits(dateStr, shift, cachedUnits, cachedUpdatedAt, null, metaUpdatedAt);
+          if (deltaShift) {
+            var deltaShiftUnits = deltaShift.units;
+            var deltaShiftMeta = metaUpdatedAt;
+            if (!isPastDate) {
+              deltaShiftUnits = _inheritLockedStatuses(deltaShiftUnits, dateStr, shift, null, timeZone);
+              try {
+                var mAfterDelta = rtdbGet('_meta/units/' + dateStr + '_' + shift + '/updatedAt');
+                if (mAfterDelta) deltaShiftMeta = mAfterDelta;
+              } catch (eMetaDelta) { /* keep previous meta */ }
+            }
+            _cachePutLarge(cache, cacheKey, JSON.stringify({ units: deltaShiftUnits, updatedAt: deltaShiftMeta }), unitsTtl);
+            console.log('[getShiftData] DELTA OK — units=' + deltaShiftUnits.length + ' from=' + cachedUpdatedAt);
+            _fbLogUsage();
+            return { settings: shiftSettings, allSectorSettings: allSectorSettings, units: deltaShiftUnits, updatedAt: deltaShiftMeta };
+          }
+        }
       } catch (e) { /* invalid cache, fall through */ }
     }
 
@@ -503,6 +572,13 @@ function getShiftData(dateStr, shift, sector, lastShiftTimestamp) {
     // Fechas pasadas: datos ya consolidados, se omite herencia (ahorra lectura del turno anterior).
     if (!isPastDate) {
       allUnits = _inheritLockedStatuses(allUnits, dateStr, shift, null, timeZone);
+      // La herencia pudo escribir un updatedAt nuevo: releer la hoja del meta
+      // (~30 B) para que el snapshot cacheado no quede marcado como viejo y
+      // la siguiente lectura no re-descargue el turno completo.
+      try {
+        var mAfterInherit = rtdbGet('_meta/units/' + dateStr + '_' + shift + '/updatedAt');
+        if (mAfterInherit) metaUpdatedAt = mAfterInherit;
+      } catch (eMetaInherit) { /* keep the meta read at the start */ }
     }
 
     // NOTA: el pre-poblado del índice de radios se eliminó del path de lectura
@@ -822,6 +898,25 @@ function getSectorData(dateStr, shift, sector, lastUpdatedAt) {
           _fbLogUsage();
           return { settings: shiftSettings, allSectorSettings: allSectorSettings, units: cachedUnits, updatedAt: cachedUpdatedAt || (meta ? meta.updatedAt : null) };
         }
+        // Delta desde snapshot del sector (mismo criterio que en getShiftData).
+        if (cachedUpdatedAt && meta && meta.updatedAt && cachedUpdatedAt !== meta.updatedAt) {
+          var deltaSec = _tryDeltaUnits(dateStr, shift, cachedUnits, cachedUpdatedAt, targetSectorStorage, meta.updatedAt);
+          if (deltaSec) {
+            var deltaSecUnits = deltaSec.units;
+            var deltaSecMeta = meta;
+            if (!isPastDate) {
+              try { deltaSecUnits = _inheritLockedStatuses(deltaSecUnits, dateStr, shift, targetSectorStorage, timeZone); } catch (eInhDelta) { console.warn('[getSectorData] inherit (delta) failed:', eInhDelta && eInhDelta.message); }
+              try {
+                var mAfterDeltaSec = rtdbGet('_meta/units/' + dateStr + '_' + shift + '/' + targetSectorStorage);
+                if (mAfterDeltaSec && mAfterDeltaSec.updatedAt) deltaSecMeta = mAfterDeltaSec;
+              } catch (eMetaDeltaSec) { /* keep previous meta */ }
+            }
+            _cachePutLarge(cache, cacheKey, JSON.stringify({ units: deltaSecUnits, updatedAt: deltaSecMeta ? deltaSecMeta.updatedAt : null }), unitsTtl);
+            console.log('[getSectorData] DELTA OK — units=' + deltaSecUnits.length + ' from=' + cachedUpdatedAt);
+            _fbLogUsage();
+            return { settings: shiftSettings, allSectorSettings: allSectorSettings, units: deltaSecUnits, updatedAt: deltaSecMeta ? deltaSecMeta.updatedAt : null };
+          }
+        }
       } catch (e) { /* invalid cache, fall through */ }
     }
 
@@ -900,6 +995,12 @@ function getSectorData(dateStr, shift, sector, lastUpdatedAt) {
       try {
         allUnits = _inheritLockedStatuses(allUnits, dateStr, shift, targetSectorStorage, timeZone);
       } catch (e) { console.warn('[getSectorData] inherit failed:', e && e.message); }
+      // La herencia pudo avanzar el meta del sector: releerlo (~30 B) para no
+      // cachear el resultado con un updatedAt viejo (miss garantizado luego).
+      try {
+        var mAfterInheritSec = rtdbGet('_meta/units/' + dateStr + '_' + shift + '/' + targetSectorStorage);
+        if (mAfterInheritSec && mAfterInheritSec.updatedAt) meta = mAfterInheritSec;
+      } catch (eMetaInheritSec) { /* keep the meta read at the start */ }
     }
 
     // Cachear también el resultado vacío (cuando hay meta): antes un sector sin
@@ -1877,6 +1978,7 @@ function _inheritLockedStatuses(allUnits, dateStr, shift, sectorStorage, timeZon
             };
             updates['_meta/units/' + dateStr + '_' + shift + '/updatedAt'] = timestamp;
             updates['_meta/units/' + dateStr + '_' + shift + '/' + curSectorStorage + '/updatedAt'] = timestamp;
+            updates['_meta/units/' + dateStr + '_' + shift + '/modified_units/' + _sanitizeRtdbKey(cur.unit_id)] = { sector: curSectorStorage, updatedAt: timestamp };
             var curMonthlyIdx = _monthlyIndexKey(dateStr, shift, cur.unit_id);
             if (curMonthlyIdx) updates[curMonthlyIdx] = _monthlyIndexEntry(cur, curSectorStorage);
             hasUpdates = true;
@@ -1927,6 +2029,7 @@ function _inheritLockedStatuses(allUnits, dateStr, shift, sectorStorage, timeZon
         };
         updates['_meta/units/' + dateStr + '_' + shift + '/updatedAt'] = timestamp;
         updates['_meta/units/' + dateStr + '_' + shift + '/' + inhSectorStorage + '/updatedAt'] = timestamp;
+        updates['_meta/units/' + dateStr + '_' + shift + '/modified_units/' + _sanitizeRtdbKey(uid)] = { sector: inhSectorStorage, updatedAt: timestamp };
         var inhMonthlyIdx = _monthlyIndexKey(dateStr, shift, uid);
         if (inhMonthlyIdx) updates[inhMonthlyIdx] = _monthlyIndexEntry(updates[inhPath], inhSectorStorage);
         hasUpdates = true;
@@ -1972,9 +2075,15 @@ function checkShiftTimestamp(dateStr, shift) {
  * @returns {Array<{unitId:string, sector:string, updatedAt:string}>}
  */
 function getChangedUnits(dateStr, shift, sinceTimestamp) {
+  const result = _getChangedUnitsRaw(dateStr, shift, sinceTimestamp);
+  _fbLogUsage();
+  return result;
+}
+
+function _getChangedUnitsRaw(dateStr, shift, sinceTimestamp) {
   const metaPath = '_meta/units/' + dateStr + '_' + shift + '/modified_units';
   const data = rtdbGet(metaPath);
-  if (!data || typeof data !== 'object') { _fbLogUsage(); return []; }
+  if (!data || typeof data !== 'object') return [];
   const result = [];
   const since = sinceTimestamp ? new Date(sinceTimestamp).getTime() : 0;
   for (const unitId in data) {
@@ -1986,7 +2095,6 @@ function getChangedUnits(dateStr, shift, sinceTimestamp) {
       result.push({ unitId: unitId, sector: entry.sector || '', updatedAt: entry.updatedAt || '' });
     }
   }
-  _fbLogUsage();
   return result;
 }
 
@@ -1998,6 +2106,12 @@ function getChangedUnits(dateStr, shift, sinceTimestamp) {
  * @returns {Array<object>} unidades encontradas (con _unitId y _sector adjuntos)
  */
 function getUnitsByIds(dateStr, shift, unitIds) {
+  const out = _getUnitsByIdsRaw(dateStr, shift, unitIds);
+  _fbLogUsage();
+  return out;
+}
+
+function _getUnitsByIdsRaw(dateStr, shift, unitIds) {
   if (!unitIds || unitIds.length === 0) return [];
   const paths = unitIds.map(function(item) {
     return 'units/' + dateStr + '_' + shift + '/' + item.sector + '/' + item.unitId;
@@ -2013,8 +2127,73 @@ function getUnitsByIds(dateStr, shift, unitIds) {
       out.push(unit);
     }
   }
-  _fbLogUsage();
   return out;
+}
+
+/**
+ * Delta desde snapshot cacheado: fusiona sobre `cachedUnits` solo las unidades
+ * modificadas desde `cachedUpdatedAt` (vía modified_units + lectura puntual),
+ * en vez de re-descargar el turno/sector completo tras cada guardado.
+ * Devuelve { units, updatedAt } o null si no es seguro aplicar delta (el
+ * caller cae a la descarga completa de siempre).
+ * sectorStorage=null → snapshot de turno completo; si no, solo ese sector.
+ */
+function _tryDeltaUnits(dateStr, shift, cachedUnits, cachedUpdatedAt, sectorStorage, resultMetaUpdatedAt) {
+  try {
+    if (!Array.isArray(cachedUnits) || !cachedUpdatedAt) return null;
+    if (isNaN(new Date(cachedUpdatedAt).getTime())) return null;
+    if (_rtdbQuotaDown()) return null;
+    // Sin unit_id en el snapshot no se puede fusionar de forma fiable.
+    for (var ci = 0; ci < cachedUnits.length; ci++) {
+      if (!String(cachedUnits[ci].unit_id || '').trim()) return null;
+    }
+    var changed = _getChangedUnitsRaw(dateStr, shift, cachedUpdatedAt);
+    if (!changed || changed.length === 0 || changed.length > 150) return null;
+
+    var cachedIds = {};
+    cachedUnits.forEach(function(u) { cachedIds[String(u.unit_id || '')] = true; });
+    var relevant = changed.filter(function(e) {
+      if (!sectorStorage) return true;
+      // Del sector buscado, o una unidad que estaba en este snapshot (mudanza fuera).
+      return toStorageSector(e.sector || '') === sectorStorage || !!cachedIds[String(e.unitId || '')];
+    });
+    if (relevant.length === 0) return null;
+
+    var fetched = _getUnitsByIdsRaw(dateStr, shift, relevant);
+    // Las unidades nunca se borran en esta app: si falta alguna pedida, algo
+    // falló (cuota/red); no fusionar a medias → fallback a descarga completa.
+    if (!fetched || fetched.length !== relevant.length) return null;
+
+    var fetchedById = {};
+    fetched.forEach(function(u) { fetchedById[String(u._unitId || u.unit_id || '')] = u; });
+
+    var merged = [];
+    var seen = {};
+    cachedUnits.forEach(function(u) {
+      var uid = String(u.unit_id || '');
+      var ch = fetchedById[uid];
+      if (ch) {
+        seen[uid] = 1;
+        var clean = _toUnitData(ch);
+        if (!sectorStorage || toStorageSector(clean.sector || '') === sectorStorage) merged.push(clean);
+        // Si cambió de sector y ya no pertenece a este snapshot, se retira.
+      } else {
+        merged.push(u);
+      }
+    });
+    fetched.forEach(function(u) {
+      var uid = String(u._unitId || u.unit_id || '');
+      if (uid && !seen[uid] && !cachedIds[uid]) {
+        var clean2 = _toUnitData(u);
+        if (!sectorStorage || toStorageSector(clean2.sector || '') === sectorStorage) merged.push(clean2);
+        seen[uid] = 1;
+      }
+    });
+    return { units: merged, updatedAt: resultMetaUpdatedAt || cachedUpdatedAt };
+  } catch (e) {
+    console.warn('[delta] no aplicable, fallback a lectura completa:', e && e.message);
+    return null;
+  }
 }
 
 function getPreviousKmEnd(currentDateStr, currentShift, unitId, sector) {
@@ -2194,6 +2373,20 @@ function _parseAmount(value) {
   const amount = String(value || '').replace(/[^0-9.,-]/g, '').replace(',', '.');
   const parsed = parseFloat(amount);
   return isNaN(parsed) ? '' : parsed;
+}
+
+// Índice puntual de personal por turno: una hoja por (nombre, sector, tipo, rol)
+// para validar duplicados sin leer el bucket completo del sector en cada guardado.
+// role: 'P1' (personnel1) | 'P2' (personnel2/copiloto). El paseo de roles espeja
+// las reglas actuales: P1 duplica contra P1 (y contra P2 si el tipo es CHOFER);
+// P2 (solo CHOFER) duplica contra P1/P2 de CHOFER del mismo sector.
+function _personnelIndexKey(nameNorm, sectorStorage, typeNorm, role) {
+  var n = _sanitizeRtdbKey(nameNorm || '');
+  if (!n) return '';
+  return n + '_' + _sanitizeRtdbKey(sectorStorage || '') + '_' + _sanitizeRtdbKey(String(typeNorm || '').toUpperCase()) + '_' + role;
+}
+function _personnelIndexPath(dateStr, shift, key) {
+  return 'personnel_index/' + dateStr + '_' + shift + '/' + key;
 }
 
 function _radioIndexPath(dateStr, shift, radio) {
@@ -2793,14 +2986,93 @@ function updateUnit(dateStr, shift, settings, unit) {
     }
   }
 
-  // --- Validación anti-duplicado: mismo sector + misma sección (CHOFER/MOTO/SERENO) no permite mismo nombre ---
+  // --- Validación anti-duplicado de personal: índice puntual por hoja ---
+  // Regla (sin cambios): mismo sector + misma sección (CHOFER/MOTO/SERENO) no
+  // permite el mismo nombre (personnel1, y personnel2 como copiloto en CHOFER).
+  // Antes se leía el bucket completo del sector en CADA guardado; ahora se lee
+  // solo la hoja personnel_index/{turno}/{nombre_sector_tipo_rol}. El escaneo
+  // del bucket queda como respaldo único por turno/sector (datos previos al
+  // índice): la primera vez escanea, valida con el método anterior y puebla
+  // el índice en el mismo PATCH; después solo se consultan hojas.
+  var newNameNorm = _normalizePersonnelName(unit.personnel1);
+  var newName2Norm = _normalizePersonnelName(unit.personnel2);
+  var targetTypeNorm = String(unit.type || '').trim().toUpperCase();
+  var statusNorm = String(unit.status || '').trim().toUpperCase();
+  var isNoPersonnelStatus = ['SIN CONDUCTOR','MANTENIMIENTO','DESPERFECTOS','SIN DOCUMENTOS','SINIESTRO','FIN APOYO','SIN OPERADOR'].indexOf(statusNorm) !== -1 || statusNorm.replace(/[.\s]/g,'') === 'TACTICOPPFF';
+  var personnelIndexWrites = {};      // paths del índice a escribir en el PATCH (backfill)
+  var personnelStaleToClear = [];     // hojas huérfanas detectadas al validar
+  var prevPersonnelLeavesToClear = [];// hojas de la versión anterior de esta unidad
+  var personnelScanDoneNow = false;   // se marca el scan solo tras PATCH exitoso
+  var personnelScanKey = 'PERSONNEL_SCAN_' + dateStr + '_' + shift + '_' + targetSector;
   try {
-    var newNameNorm = _normalizePersonnelName(unit.personnel1);
-    var newName2Norm = _normalizePersonnelName(unit.personnel2);
-    var targetTypeNorm = String(unit.type || '').trim().toUpperCase();
-    var statusNorm = String(unit.status || '').trim().toUpperCase();
-    var isNoPersonnelStatus = ['SIN CONDUCTOR','MANTENIMIENTO','DESPERFECTOS','SIN DOCUMENTOS','SINIESTRO','FIN APOYO','SIN OPERADOR'].indexOf(statusNorm) !== -1 || statusNorm.replace(/[.\s]/g,'') === 'TACTICOPPFF';
+    var personnelDupError = null;
+    var selfUidForIndex = _sanitizeRtdbKey(unit.unit_id);
+    // Hojas de la versión anterior (previousUnit) que este guardado reemplaza:
+    // se leen solo si nombre/sector/tipo cambió (si no, el PATCH las sobrescribe).
+    if (previousUnit) {
+      var prevUidSan = _sanitizeRtdbKey(previousUnit.unit_id || unit.unit_id || '');
+      var prevSectorForIdx = toStorageSector(previousUnit.sector || targetSector);
+      var prevTypeForIdx = String(previousUnit.type || '').trim().toUpperCase();
+      var prevIdxItems = [
+        { name: _normalizePersonnelName(previousUnit.personnel1), role: 'P1', newName: newNameNorm },
+        { name: _normalizePersonnelName(previousUnit.personnel2), role: 'P2', newName: (targetTypeNorm === 'CHOFER' ? newName2Norm : '') }
+      ];
+      prevIdxItems.forEach(function (it) {
+        if (!it.name || !prevUidSan) return;
+        var prevKey = _personnelIndexKey(it.name, prevSectorForIdx, prevTypeForIdx, it.role);
+        var newKey = _personnelIndexKey(it.newName || '', targetSector, targetTypeNorm, it.role);
+        if (!prevKey || prevKey === newKey) return;
+        var prevEntry = null;
+        try { prevEntry = rtdbGet(_personnelIndexPath(dateStr, shift, prevKey)); } catch (ePrevLeaf) { prevEntry = null; }
+        if (prevEntry && _sanitizeRtdbKey(String(prevEntry.unit_id || '')) === prevUidSan) {
+          prevPersonnelLeavesToClear.push(_personnelIndexPath(dateStr, shift, prevKey));
+        }
+      });
+    }
+    var checkPersonnelLeaf = function (nameNorm, role) {
+      if (personnelDupError || !nameNorm) return;
+      var leafKey = _personnelIndexKey(nameNorm, targetSector, targetTypeNorm, role);
+      if (!leafKey) return;
+      var entry = null;
+      try { entry = rtdbGet(_personnelIndexPath(dateStr, shift, leafKey)); } catch (eLeaf) { entry = null; }
+      if (!entry || typeof entry !== 'object') return;
+      var entryUid = _sanitizeRtdbKey(String(entry.unit_id || '').trim());
+      if (selfUidForIndex && entryUid === selfUidForIndex) return; // yo mismo
+      var realUnit = null;
+      try {
+        var eSector = String(entry.sector || '').trim();
+        realUnit = rtdbGet('units/' + dateStr + '_' + shift + '/' + (eSector ? toStorageSector(eSector) : targetSector) + '/' + entryUid);
+      } catch (eReal) { realUnit = null; }
+      var roleField = role === 'P2' ? 'personnel2' : 'personnel1';
+      var isReal = !!(realUnit && typeof realUnit === 'object'
+        && _normalizePersonnelName(realUnit[roleField]) === nameNorm
+        && toStorageSector(realUnit.sector || entry.sector || targetSector) === targetSector
+        && String(realUnit.type || '').trim().toUpperCase() === targetTypeNorm);
+      if (!isReal) { personnelStaleToClear.push(_personnelIndexPath(dateStr, shift, leafKey)); return; }
+      // Mismo móvil y mismo sector/sección: es esta misma unidad (su unit_id
+      // pudo regenerarse); no tratarlo como duplicado de otro.
+      if (_normUnitId(realUnit.id) && _normUnitId(realUnit.id) === _normUnitId(unit.id)) return;
+      if (role === 'P2') {
+        personnelDupError = nameNorm === newName2Norm
+          ? 'DUPLICATE_PERSONNEL: El nombre "' + unit.personnel2 + '" ya está registrado en el sector ' + targetSector + ' - sección CHOFER.'
+          : 'DUPLICATE_PERSONNEL: El nombre "' + unit.personnel1 + '" ya está registrado como copiloto en el sector ' + targetSector + ' - sección CHOFER.';
+      } else {
+        personnelDupError = nameNorm === newName2Norm
+          ? 'DUPLICATE_PERSONNEL: El nombre "' + unit.personnel2 + '" ya está registrado en el sector ' + targetSector + ' - sección CHOFER.'
+          : 'DUPLICATE_PERSONNEL: El nombre "' + unit.personnel1 + '" ya está registrado en el sector ' + targetSector + ' - sección ' + targetTypeNorm + '. No se permite duplicar personal en el mismo sector y sección.';
+      }
+    };
     if (newNameNorm && !isNoPersonnelStatus) {
+      checkPersonnelLeaf(newNameNorm, 'P1');
+      if (targetTypeNorm === 'CHOFER') checkPersonnelLeaf(newNameNorm, 'P2');
+      if (!personnelDupError && targetTypeNorm === 'CHOFER' && newName2Norm && newName2Norm !== newNameNorm) {
+        checkPersonnelLeaf(newName2Norm, 'P1');
+        checkPersonnelLeaf(newName2Norm, 'P2');
+      }
+      if (personnelDupError) return { success: false, error: personnelDupError };
+      var scanAlreadyDone = false;
+      try { scanAlreadyDone = !!CacheService.getScriptCache().get(personnelScanKey); } catch (eScanFlag) { scanAlreadyDone = false; }
+      if (!scanAlreadyDone) {
       var existingBySector = rtdbGet('units/' + dateStr + '_' + shift + '/' + targetSector);
       if (existingBySector) {
         var newUnitIdNorm = _sanitizeRtdbKey(unit.unit_id);
@@ -2811,6 +3083,23 @@ function updateUnit(dateStr, shift, settings, unit) {
           // Skip self (mismo unit_id)
           if (newUnitIdNorm && String(ex.unit_id || '').trim() === newUnitIdNorm) continue;
           var exTypeNorm = String(ex.type || '').trim().toUpperCase();
+          // Backfill del índice puntual con lo que ya existe en el bucket
+          // (se escribe en el PATCH de este mismo guardado, sin lecturas extra).
+          var exStatusNorm = String(ex.status || '').trim().toUpperCase();
+          var exNoPersonnel = ['SIN CONDUCTOR','MANTENIMIENTO','DESPERFECTOS','SIN DOCUMENTOS','SINIESTRO','FIN APOYO','SIN OPERADOR'].indexOf(exStatusNorm) !== -1 || exStatusNorm.replace(/[.\s]/g,'') === 'TACTICOPPFF';
+          if (!exNoPersonnel) {
+            var exUidForIdx = String(ex.unit_id || key || '').trim();
+            var exP1NormB = _normalizePersonnelName(ex.personnel1);
+            if (exP1NormB) {
+              personnelIndexWrites[_personnelIndexPath(dateStr, shift, _personnelIndexKey(exP1NormB, targetSector, exTypeNorm, 'P1'))] = { unit_id: exUidForIdx, sector: targetSector, type: exTypeNorm, role: 'P1', id: String(ex.id || '') };
+            }
+            if (exTypeNorm === 'CHOFER') {
+              var exP2NormB = _normalizePersonnelName(ex.personnel2);
+              if (exP2NormB) {
+                personnelIndexWrites[_personnelIndexPath(dateStr, shift, _personnelIndexKey(exP2NormB, targetSector, exTypeNorm, 'P2'))] = { unit_id: exUidForIdx, sector: targetSector, type: exTypeNorm, role: 'P2', id: String(ex.id || '') };
+              }
+            }
+          }
           if (exTypeNorm !== targetTypeNorm) continue;
           var exNameNorm = _normalizePersonnelName(ex.personnel1);
           if (!exNameNorm) continue;
@@ -2842,6 +3131,10 @@ function updateUnit(dateStr, shift, settings, unit) {
             }
           }
         }
+        // Escaneo de respaldo completado (sin error): el índice queda poblado
+        // para este sector; recién tras el PATCH exitoso se marca el flag.
+        personnelScanDoneNow = true;
+        }
       }
     }
   } catch (e) { /* no bloquear guardado por error de validación, loggear */ console.error('[updateUnit duplicate check] ERROR', e); }
@@ -2854,24 +3147,31 @@ function updateUnit(dateStr, shift, settings, unit) {
   // Entrada "huerfana" del indice de radios que debe borrarse; se acumula aqui
   // para incluirla en el PATCH multiple (evita un rtdbSet extra).
   var staleRadioToClear = '';
-  // Una sola lectura del indice del turno: se usa para validar duplicados y
-  // para limpiar entradas viejas dentro del mismo PATCH.
-  var radioIndexNode = null;
-  try { radioIndexNode = rtdbGet('radio_index/' + dateStr + '_' + shift); } catch (eRi) { radioIndexNode = null; }
-   // Índice vacío => puede requerir escaneo del turno. Para no repetir el
-   // escaneo (lectura del árbol completo) en cada guardado, se hace como
-   // máximo una vez por turno (flag en cache). Si el índice ya tiene entradas,
-   // se confía en él y se omite el escaneo.
-   var _radioIndexEmpty = !radioIndexNode || typeof radioIndexNode !== 'object' || Object.keys(radioIndexNode).length === 0;
+  // Lecturas puntuales del índice (antes: nodo radio_index completo en cada
+  // guardado). Solo se lee la hoja de la radio nueva y, si cambió, la de la
+  // radio anterior de esta unidad (previousUnit) para limpiarla en el PATCH
+  // únicamente si apunta a esta misma unidad.
+  var oldRadioEntryIsSelf = false;
+   // Escaneo del turno completo (respaldo para datos previos al índice) como
+   // máximo una vez por turno (flag en cache). Si la hoja de la radio existe,
+   // el índice está en uso y se omite el escaneo marcando el flag.
    var _radioScanDone = false;
    try { _radioScanDone = !!CacheService.getScriptCache().get('RADIO_SCAN_' + dateStr + '_' + shift); } catch (eRs) { _radioScanDone = false; }
   try {
+    if (oldRadioNorm && oldRadioNorm !== '--' && oldRadioNorm !== newRadioNorm) {
+      var oldRadioEntry = null;
+      try { oldRadioEntry = rtdbGet('radio_index/' + dateStr + '_' + shift + '/' + _sanitizeRtdbKey(oldRadioNorm)); } catch (eOldRadio) { oldRadioEntry = null; }
+      var selfUidForRadio = _sanitizeRtdbKey(unit.unit_id);
+      if (oldRadioEntry && selfUidForRadio && _sanitizeRtdbKey(String(oldRadioEntry.unit_id || '')) === selfUidForRadio) {
+        oldRadioEntryIsSelf = true;
+      }
+    }
     if (newRadioNorm && newRadioNorm !== '--') {
       var selfUidNorm = _sanitizeRtdbKey(unit.unit_id);
-      var radioIdxEntry = (radioIndexNode && typeof radioIndexNode === 'object')
-        ? radioIndexNode[_sanitizeRtdbKey(newRadioNorm)]
-        : null;
+      var radioIdxEntry = null;
+      try { radioIdxEntry = rtdbGet('radio_index/' + dateStr + '_' + shift + '/' + _sanitizeRtdbKey(newRadioNorm)); } catch (eRi) { radioIdxEntry = null; }
       if (radioIdxEntry) {
+        try { CacheService.getScriptCache().put('RADIO_SCAN_' + dateStr + '_' + shift, '1', 21600); } catch (eFlag0) { /* ignore */ }
         var idxUid = String(radioIdxEntry.unit_id || '').trim();
         var idxUidSan = _sanitizeRtdbKey(idxUid);
         var selfUidSan = selfUidNorm;
@@ -2903,7 +3203,7 @@ function updateUnit(dateStr, shift, settings, unit) {
             return { success: false, error: dupMsg };
           }
         }
-      } else if (_radioIndexEmpty && !_radioScanDone) {
+      } else if (!_radioScanDone) {
         // Índice vacío: construirlo una sola vez leyendo todo el turno y registrar entradas
         // (se ejecuta como máximo una vez por turno gracias al flag en cache).
         try {
@@ -3035,20 +3335,10 @@ function updateUnit(dateStr, shift, settings, unit) {
   }
 
   try {
-    if (radioIndexNode && typeof radioIndexNode === 'object') {
-      const selfSan = _sanitizeRtdbKey(String(unit_id || '').trim());
-      const newNorm = String(newRadioNorm || '').trim().toUpperCase();
-      for (var radioKey in radioIndexNode) {
-        if (!radioIndexNode.hasOwnProperty(radioKey)) continue;
-        var entry = radioIndexNode[radioKey];
-        if (!entry || typeof entry !== 'object') continue;
-        var entryUid = _sanitizeRtdbKey(String(entry.unit_id || '').trim());
-        if (!entryUid || entryUid !== selfSan) continue;
-        var entryRadio = String(radioKey).trim().toUpperCase();
-        if (entryRadio !== newNorm) {
-          updates['radio_index/' + dateStr + '_' + shift + '/' + radioKey] = null;
-        }
-      }
+    // Limpieza de la radio anterior de ESTA unidad (hoja verificada arriba)
+    // en vez de recorrer el índice completo buscando entradas suyas.
+    if (oldRadioEntryIsSelf) {
+      updates['radio_index/' + dateStr + '_' + shift + '/' + _sanitizeRtdbKey(oldRadioNorm)] = null;
     }
     if (staleRadioToClear) {
       updates['radio_index/' + dateStr + '_' + shift + '/' + _sanitizeRtdbKey(staleRadioToClear)] = null;
@@ -3061,6 +3351,30 @@ function updateUnit(dateStr, shift, settings, unit) {
       };
     }
   } catch (eIdx) { console.warn('[updateUnit radio index update] ERROR', eIdx && eIdx.message); }
+
+  // Mantenimiento del índice puntual de personal en el mismo PATCH.
+  try {
+    personnelStaleToClear.forEach(function (p) { updates[p] = null; });
+    prevPersonnelLeavesToClear.forEach(function (p) { updates[p] = null; });
+    for (var bwKey in personnelIndexWrites) {
+      if (personnelIndexWrites.hasOwnProperty(bwKey)) updates[bwKey] = personnelIndexWrites[bwKey];
+    }
+    var finTypeNorm = String(data.type || '').trim().toUpperCase();
+    var finStatusNorm = String(data.status || '').trim().toUpperCase();
+    var finNoPersonnel = ['SIN CONDUCTOR','MANTENIMIENTO','DESPERFECTOS','SIN DOCUMENTOS','SINIESTRO','FIN APOYO','SIN OPERADOR'].indexOf(finStatusNorm) !== -1 || finStatusNorm.replace(/[.\s]/g,'') === 'TACTICOPPFF';
+    if (!finNoPersonnel) {
+      var finP1 = _normalizePersonnelName(data.personnel1);
+      if (finP1) {
+        updates[_personnelIndexPath(dateStr, shift, _personnelIndexKey(finP1, targetSector, finTypeNorm, 'P1'))] = { unit_id: unit_id, sector: targetSector, type: finTypeNorm, role: 'P1', id: String(data.id || '') };
+      }
+      if (finTypeNorm === 'CHOFER') {
+        var finP2 = _normalizePersonnelName(data.personnel2);
+        if (finP2) {
+          updates[_personnelIndexPath(dateStr, shift, _personnelIndexKey(finP2, targetSector, finTypeNorm, 'P2'))] = { unit_id: unit_id, sector: targetSector, type: finTypeNorm, role: 'P2', id: String(data.id || '') };
+        }
+      }
+    }
+  } catch (ePersIdx) { console.warn('[updateUnit personnel index update] ERROR', ePersIdx && ePersIdx.message); }
 
   let prevShiftInfo = null;
   if (unit.id && unit.kmStart && unit.kmStart !== '0') {
@@ -3119,9 +3433,28 @@ function updateUnit(dateStr, shift, settings, unit) {
     _appendFuelRecords(settings || {}, unit, dateStr, targetSector, previousUnit, shift, unit_id);
   }
 
+  // El PATCH ya persistió el backfill del índice: marcar el escaneo como hecho.
+  if (personnelScanDoneNow) {
+    try { CacheService.getScriptCache().put(personnelScanKey, '1', 21600); } catch (eScanSet) { /* ignore */ }
+  }
+
   const cache = CacheService.getScriptCache();
-  _cacheRemoveLarge(cache, 'UNITS_' + dateStr + '_' + shift);
-  _cacheRemoveLarge(cache, 'UNITS_' + dateStr + '_' + shift + '_' + targetSector);
+  // Parchear los snapshots cacheados con la unidad recién guardada en vez de
+  // borrarlos: el siguiente lector encuentra la caché al día (o aplica delta
+  // desde ella) en vez de re-descargar turno/sector completos desde RTDB.
+  // Si no había snapshot utilizable, se borra (comportamiento anterior).
+  var _unitsCacheTtl = (String(dateStr || '') < Utilities.formatDate(new Date(), timeZone, 'yyyy-MM-dd')) ? 21600 : 3600;
+  var _patchedUnitForCache = _toUnitData(data);
+  if (!_patchUnitsCache(cache, 'UNITS_' + dateStr + '_' + shift, _patchedUnitForCache, timestamp, _unitsCacheTtl)) {
+    _cacheRemoveLarge(cache, 'UNITS_' + dateStr + '_' + shift);
+  }
+  if (!_patchUnitsCache(cache, 'UNITS_' + dateStr + '_' + shift + '_' + targetSector, _patchedUnitForCache, timestamp, _unitsCacheTtl)) {
+    _cacheRemoveLarge(cache, 'UNITS_' + dateStr + '_' + shift + '_' + targetSector);
+  }
+  // Si la unidad venía de otro sector, la caché del sector anterior queda obsoleta.
+  if (previousUnit && previousUnit.sector && toStorageSector(previousUnit.sector) !== targetSector) {
+    _cacheRemoveLarge(cache, 'UNITS_' + dateStr + '_' + shift + '_' + toStorageSector(previousUnit.sector));
+  }
   _cacheRemoveLarge(cache, 'SHEET_UNITS_' + dateStr + '_' + shift);
   if (prevShiftInfo) {
     try { _cacheRemoveLarge(cache, 'UNITS_' + prevShiftInfo.date + '_' + prevShiftInfo.shift); } catch (e) {}
@@ -3199,8 +3532,26 @@ function setUnitAvailability(dateStr, shift, sector, unitId, disponible, session
     rtdbPatchMulti(updates);
 
     const cache = CacheService.getScriptCache();
-    _cacheRemoveLarge(cache, 'UNITS_' + date + '_' + turno);
-    _cacheRemoveLarge(cache, 'UNITS_' + date + '_' + turno + '_' + storageSector);
+    // Parchear snapshots (esta función ya tiene el ScriptLock) en vez de
+    // borrarlos; si no había snapshot utilizable, borrar como antes.
+    var _availTtl = (String(date || '') < Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'yyyy-MM-dd')) ? 21600 : 3600;
+    var _patchAvail = function (units) {
+      var foundAvail = false;
+      for (var ai = 0; ai < units.length; ai++) {
+        if (String(units[ai].unit_id || '') === key) {
+          units[ai].disponible = value;
+          units[ai].disponiblePor = value ? '' : authenticatedUser;
+          foundAvail = true;
+        }
+      }
+      return foundAvail;
+    };
+    if (!_mutateUnitsCache(cache, 'UNITS_' + date + '_' + turno, timestamp, _availTtl, _patchAvail, true)) {
+      _cacheRemoveLarge(cache, 'UNITS_' + date + '_' + turno);
+    }
+    if (!_mutateUnitsCache(cache, 'UNITS_' + date + '_' + turno + '_' + storageSector, timestamp, _availTtl, _patchAvail, true)) {
+      _cacheRemoveLarge(cache, 'UNITS_' + date + '_' + turno + '_' + storageSector);
+    }
     _cacheRemoveLarge(cache, 'SHEET_UNITS_' + date + '_' + turno);
     _fbLogUsage();
     return { success: true, disponible: value, auth: _authInfo() };

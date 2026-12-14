@@ -2439,7 +2439,21 @@ export const generateTaserReport = (
 
   // La tabla consolidada siempre va en una página aparte al final del PDF.
   doc.addPage();
-  const consolidateStartY = 15;
+  // Encabezado del consolidado: título, turno y fecha (mismo formato del reporte de radios).
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(14);
+  doc.text('REPORTE DE TASER Y BODYCAM', pageWidth / 2, 15, { align: 'center' });
+
+  doc.setLineWidth(0.7);
+  doc.rect(pageWidth / 2 - 75, 20, 150, 15);
+  doc.setFontSize(22);
+  doc.text(`TURNO ${shift.toUpperCase()}`, pageWidth / 2, 31, { align: 'center' });
+
+  doc.setFontSize(12);
+  doc.setFont('helvetica', 'normal');
+  doc.text(formatLongDate(date).toUpperCase(), pageWidth / 2, 42, { align: 'center' });
+
+  const consolidateStartY = 50;
   // Ancho total de la tabla: 50 + 40 + 40 + 40 = 170 mm.
   // Se calcula un margen simétrico para que quede centrada horizontalmente.
   const consolidateTableWidth = 170;

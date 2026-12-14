@@ -35,6 +35,47 @@ const readStoredSession = (): LoginSession | null => {
   }
 };
 
+// Snapshots en sessionStorage: sobreviven a la recarga del iframe de GAS
+// (donde los refs en memoria se pierden y todo se re-descargaba). Al restaurar
+// se vuelve a pedir al servidor con el timestamp guardado: si no cambió,
+// responde noChanges y no hay descarga RTDB del turno/sector.
+const SNAP_PREFIX = 'rpt_snap_';
+const snapSave = (key: string, payload: any) => {
+  try { sessionStorage.setItem(SNAP_PREFIX + key, JSON.stringify(payload)); } catch { /* storage no disponible */ }
+};
+const snapLoad = (key: string): any | null => {
+  try {
+    const raw = sessionStorage.getItem(SNAP_PREFIX + key);
+    return raw ? JSON.parse(raw) : null;
+  } catch { return null; }
+};
+const snapClearAll = () => {
+  try {
+    const keys: string[] = [];
+    for (let i = 0; i < sessionStorage.length; i++) {
+      const k = sessionStorage.key(i);
+      if (k && k.startsWith(SNAP_PREFIX)) keys.push(k);
+    }
+    keys.forEach(k => sessionStorage.removeItem(k));
+  } catch { /* ignore */ }
+};
+// Fusiona unidades puntuales (sondeo selectivo) en el arreglo crudo guardado.
+const mergeSnapshotUnits = (snapUnits: any[], changed: any[]): any[] => {
+  const byId = new Map<string, any>();
+  (snapUnits || []).forEach(u => {
+    const id = String(u?.unit_id || '');
+    if (id) byId.set(id, u);
+  });
+  (changed || []).forEach(u => {
+    const clean: any = { ...(u || {}) };
+    delete clean._unitId;
+    delete clean._sector;
+    const id = String(clean.unit_id || '');
+    if (id) byId.set(id, clean);
+  });
+  return Array.from(byId.values());
+};
+
 type ReportGenerators = typeof import('./utils/reportGenerator');
 declare global {
   interface Window {
@@ -259,6 +300,50 @@ const [reportOperatorOptions, setReportOperatorOptions] = useState<string[]>([])
   const getFetchKey = (dateStr: string, shiftVal: string, sectorVal: string) => 
     dateStr + '|' + shiftVal + '|' + (sectorVal || '').trim().toUpperCase(); 
 
+  // Aplica un payload completo de turno (getShiftData) a la vista de
+  // Visualización. Se reutiliza tanto en la carga normal como al restaurar
+  // el snapshot de sessionStorage tras una recarga.
+  const applyVisualizationData = (data: any, dateStr: string, shift: string) => {
+    const bySector: Record<string, UnitData[]> = {};
+    (data.units || []).forEach((u: UnitData) => {
+      const sec = normalizeUnitSector(u.sector);
+      if (!bySector[sec]) bySector[sec] = [];
+      bySector[sec].push(u);
+    });
+
+    const visData: Record<string, { units: UnitData[], settings: AppSettings }> = {};
+    const allSectorSettings: Record<string, AppSettings> = data.allSectorSettings || {};
+    let finalSettings = settings;
+
+    SECTORS.forEach((s, sIndex) => {
+      const sNorm = String(s).trim().toUpperCase();
+      const safeSettings = buildSafeSettings(allSectorSettings[s] || data.settings, s, shift);
+      visData[s] = { units: bySector[sNorm] || [], settings: safeSettings };
+      allSectorSettings[s] = safeSettings;
+      if (sIndex === 0) finalSettings = { ...settings, ...safeSettings, turno: shift };
+    });
+
+    setVisualizationSectorsData(visData);
+    setSectorSettingsMap(allSectorSettings);
+    setSettings(finalSettings);
+    if (data.updatedAt) lastShiftTimestampRef.current = data.updatedAt;
+  };
+
+  // Igual que applyVisualizationData pero para Estadísticas/Mapa.
+  const applyStatsData = (data: any, shift: string) => {
+    const aggregatedUnits: UnitData[] = (data.units || [])
+      .map((u: UnitData) => ({ ...u, sector: normalizeUnitSector(u.sector) }))
+      .filter((u: UnitData) => !u.sector || (SECTORS as string[]).includes(u.sector));
+    const aggregatedSettings: Record<string, AppSettings> = data.allSectorSettings || {};
+    SECTORS.forEach((s) => {
+      if (!aggregatedSettings[s]) aggregatedSettings[s] = buildSafeSettings(data.settings, s, shift);
+    });
+    setUnits(aggregatedUnits);
+    setSectorSettingsMap(aggregatedSettings);
+    if (data.updatedAt) lastStatsTimestampRef.current = data.updatedAt;
+    return aggregatedUnits;
+  };
+
   const loadData = (dateStr: string, shift: string, view?: string, silent?: boolean, force?: boolean) => {
     const loadId = ++loadingIdRef.current;
     if (!silent) setLoading(true);
@@ -267,10 +352,21 @@ const [reportOperatorOptions, setReportOperatorOptions] = useState<string[]>([])
       lastFetchedAtMap.current = {};
       lastShiftTimestampRef.current = null;
       lastStatsTimestampRef.current = null;
+      snapClearAll();
     }
     if (typeof google !== 'undefined' && google.script && google.script.run) {
       if (view === 'VISUALIZATION') {
         const currentLoadId = loadId;
+
+        // Restaurar snapshot de la pestaña tras una recarga: se aplica la
+        // foto guardada y luego se confirma contra el servidor con su
+        // timestamp (si no cambió, noChanges y cero descarga del turno).
+        const visSnap = snapLoad('shift|' + dateStr + '|' + shift);
+        if (visSnap && Array.isArray(visSnap.units) && visSnap.updatedAt) {
+          try {
+            applyVisualizationData({ units: visSnap.units, allSectorSettings: visSnap.allSectorSettings || {}, settings: visSnap.settings, updatedAt: visSnap.updatedAt }, dateStr, shift);
+          } catch (eSnapVis) { /* snapshot no utilizable: sigue la carga normal */ }
+        }
 
         google.script.run
           .withSuccessHandler((data: any) => {
@@ -284,30 +380,11 @@ const [reportOperatorOptions, setReportOperatorOptions] = useState<string[]>([])
             }
 
             try {
-              const bySector: Record<string, UnitData[]> = {};
-              (data.units || []).forEach((u: UnitData) => {
-                const sec = normalizeUnitSector(u.sector);
-                if (!bySector[sec]) bySector[sec] = [];
-                bySector[sec].push(u);
-              });
-
-              const visData: Record<string, { units: UnitData[], settings: AppSettings }> = {};
-              const allSectorSettings: Record<string, AppSettings> = data.allSectorSettings || {};
-              let finalSettings = settings;
-
-              SECTORS.forEach((s, sIndex) => {
-                const sNorm = String(s).trim().toUpperCase();
-                const safeSettings = buildSafeSettings(allSectorSettings[s] || data.settings, s, shift);
-                visData[s] = { units: bySector[sNorm] || [], settings: safeSettings };
-                allSectorSettings[s] = safeSettings;
-                if (sIndex === 0) finalSettings = { ...settings, ...safeSettings, turno: shift };
-              });
-
-              setVisualizationSectorsData(visData);
-              setSectorSettingsMap(allSectorSettings);
-              setSettings(finalSettings);
+              applyVisualizationData(data, dateStr, shift);
               console.info('[App] getShiftData (visualizacion) auth=' + JSON.stringify(data.auth) + ' units=' + (data.units?.length || 0));
-              if (data.updatedAt) lastShiftTimestampRef.current = data.updatedAt;
+              if (data.updatedAt) {
+                snapSave('shift|' + dateStr + '|' + shift, { updatedAt: data.updatedAt, units: data.units || [], allSectorSettings: data.allSectorSettings || {}, settings: data.settings });
+              }
             } catch (e) {
               console.error('Error aggregating sector data:', e);
             } finally {
@@ -335,23 +412,24 @@ const [reportOperatorOptions, setReportOperatorOptions] = useState<string[]>([])
       if (view === 'STATISTICS' || view === 'MAP') {
         const currentLoadId = loadId;
 
+        const statsSnap = snapLoad('shift|' + dateStr + '|' + shift);
+        if (statsSnap && Array.isArray(statsSnap.units) && statsSnap.updatedAt) {
+          try {
+            applyStatsData({ units: statsSnap.units, allSectorSettings: statsSnap.allSectorSettings || {}, settings: statsSnap.settings, updatedAt: statsSnap.updatedAt }, shift);
+          } catch (eSnapStats) { /* snapshot no utilizable: sigue la carga normal */ }
+        }
+
         google.script.run
           .withSuccessHandler((data: any) => {
             if (currentLoadId !== loadingIdRef.current) return;
             if (!data) { setLoading(false); return; }
             if (data.noChanges) { setLoading(false); return; }
             try {
-              const aggregatedUnits: UnitData[] = (data.units || [])
-                .map((u: UnitData) => ({ ...u, sector: normalizeUnitSector(u.sector) }))
-                .filter((u: UnitData) => !u.sector || (SECTORS as string[]).includes(u.sector));
-              const aggregatedSettings: Record<string, AppSettings> = data.allSectorSettings || {};
-              SECTORS.forEach((s) => {
-                if (!aggregatedSettings[s]) aggregatedSettings[s] = buildSafeSettings(data.settings, s, shift);
-              });
-              setUnits(aggregatedUnits);
-              setSectorSettingsMap(aggregatedSettings);
+              const aggregatedUnits = applyStatsData(data, shift);
               console.info('[App] getShiftData (stats/map) auth=' + JSON.stringify(data.auth) + ' units=' + aggregatedUnits.length);
-              if (data.updatedAt) lastStatsTimestampRef.current = data.updatedAt;
+              if (data.updatedAt) {
+                snapSave('shift|' + dateStr + '|' + shift, { updatedAt: data.updatedAt, units: data.units || [], allSectorSettings: data.allSectorSettings || {}, settings: data.settings });
+              }
             } catch (e) {
               console.error('Error aggregating statistics data:', e);
             } finally {
@@ -378,6 +456,16 @@ const [reportOperatorOptions, setReportOperatorOptions] = useState<string[]>([])
 
       if (view === 'RETEN') {
         const currentLoadId = loadId;
+        const retenSnap = snapLoad('reten|' + getFetchKey(dateStr, shift, currentSector))
+          || snapLoad('sector|' + getFetchKey(dateStr, shift, currentSector));
+        if (retenSnap) {
+          if (retenSnap.settings) {
+            setSettings(prev => buildSafeSettings({ ...prev, ...retenSnap.settings }, currentSector, shift));
+          }
+          if (retenSnap.updatedAt) {
+            lastFetchedAtMap.current[getFetchKey(dateStr, shift, currentSector)] = retenSnap.updatedAt;
+          }
+        }
         google.script.run
           .withSuccessHandler((data) => {
             if (currentLoadId !== loadingIdRef.current) return;
@@ -387,6 +475,7 @@ const [reportOperatorOptions, setReportOperatorOptions] = useState<string[]>([])
             }
             if ((data as any)?.updatedAt) {
               lastFetchedAtMap.current[getFetchKey(dateStr, shift, currentSector)] = (data as any).updatedAt;
+              snapSave('reten|' + getFetchKey(dateStr, shift, currentSector), { settings: data?.settings, updatedAt: (data as any).updatedAt });
             }
             setLoading(false);
           })
@@ -418,6 +507,7 @@ const [reportOperatorOptions, setReportOperatorOptions] = useState<string[]>([])
           // Remember the shift/sector timestamp to make the next reload cheap.
           if ((data as any).updatedAt) {
             lastFetchedAtMap.current[getFetchKey(dateStr, shift, currentSector)] = (data as any).updatedAt;
+            snapSave('sector|' + getFetchKey(dateStr, shift, currentSector), { settings: data.settings, allSectorSettings: (data as any).allSectorSettings || {}, units: data.units || [], updatedAt: (data as any).updatedAt });
           }
 
           // 1. Map and clean incoming units
@@ -632,6 +722,14 @@ id: d.id,
           });
         };
 
+        // Restaurar snapshot del sector tras recarga: el successHandler lo
+        // aplica tal cual; luego la llamada real confirma con timestamp
+        // (noChanges si nada cambió en el servidor).
+        const sectorSnap = snapLoad('sector|' + getFetchKey(dateStr, shift, currentSector));
+        if (sectorSnap && Array.isArray(sectorSnap.units)) {
+          try { successHandler(sectorSnap); } catch (eSnapSector) { /* snapshot no utilizable */ }
+        }
+
         const runner = google.script.run.withSuccessHandler(successHandler).withFailureHandler((err: any) => {
           if (loadId !== loadingIdRef.current) return;
           console.error('Failed to get data', err);
@@ -731,6 +829,14 @@ id: d.id,
                   checking = false;
                   if (togglingUnitIdRef.current) return;
                   applyChangedUnits(unitsById);
+                  // El timestamp avanza: el snapshot guardado debe reflejar
+                  // estas unidades, si no una recarga lo restauraría viejo
+                  // y el servidor respondería noChanges sobre datos viejos.
+                  const pollSnapKey = 'shift|' + selectedDate + '|' + settings.turno;
+                  const pollSnap = snapLoad(pollSnapKey);
+                  if (pollSnap && Array.isArray(pollSnap.units)) {
+                    snapSave(pollSnapKey, { ...pollSnap, updatedAt: updatedAt, units: mergeSnapshotUnits(pollSnap.units, unitsById) });
+                  }
                   lastShiftTimestampRef.current = updatedAt;
                 })
                 .withFailureHandler(() => { checking = false; })
@@ -1450,6 +1556,9 @@ hours: '--:-- - --:--',
               if (fullRes.allSectorSettings) setSectorSettingsMap(fullRes.allSectorSettings);
               if (fullRes.updatedAt) lastShiftTimestampRef.current = fullRes.updatedAt;
             }
+            if (fullRes.updatedAt) {
+              snapSave('shift|' + date + '|' + shift, { updatedAt: fullRes.updatedAt, units: fullRes.units, allSectorSettings: fullRes.allSectorSettings || {}, settings: (fullRes as any).settings });
+            }
           }
         } else if (res && res.units) {
           dataToUse = { units: res.units, allSectorSettings: res.allSectorSettings || {} };
@@ -1460,6 +1569,9 @@ hours: '--:-- - --:--',
             setUnits(res.units);
             if (res.allSectorSettings) setSectorSettingsMap(res.allSectorSettings);
             if (res.updatedAt) lastShiftTimestampRef.current = res.updatedAt;
+          }
+          if (res.updatedAt) {
+            snapSave('shift|' + date + '|' + shift, { updatedAt: res.updatedAt, units: res.units, allSectorSettings: res.allSectorSettings || {}, settings: (res as any).settings });
           }
         } else {
           throw new Error('No se pudo cargar la información del turno.');
