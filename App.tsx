@@ -690,18 +690,22 @@ id: d.id,
   };
 
   // Sincronización entre despachadores: Apps Script no puede hacer push, así
-  // que se sondea el meta del turno cada 15 s. La consulta solo trae el timestamp
-  // (743 bytes). Si algo cambió, se descargan solo las unidades modificadas
-  // (sondeo selectivo por unidad), no el turno completo (~397 KB).
+  // que se sondea el meta del turno cada 35 s. La consulta solo trae el timestamp.
+  // Si algo cambió, se descargan solo las unidades modificadas (sondeo selectivo),
+  // no el turno completo.
   useEffect(() => {
     if (currentView !== 'VISUALIZATION' || isReadOnly) return;
+    // Fechas pasadas: datos cerrados, sin sondeo (evita lecturas RTDB inútiles).
+    const todayStr = new Date().toLocaleDateString('en-CA');
+    if (selectedDate && selectedDate < todayStr) return;
+
     let checking = false;
     const check = () => {
       if (typeof google === 'undefined' || !google.script || !google.script.run) return;
       // Pestaña en segundo plano: no gastar lecturas de RTDB.
       if (document.visibilityState === 'hidden') return;
       // Evitar disparos duplicados por focus/visibilitychange justo después del tick del temporizador.
-      if (Date.now() - lastPollRef.current < 25000) { checking = false; return; }
+      if (Date.now() - lastPollRef.current < 55000) { checking = false; return; }
       lastPollRef.current = Date.now();
       // No sobrescribir el valor optimista mientras se guarda el clic local.
       if (togglingUnitIdRef.current || checking) return;
@@ -739,7 +743,7 @@ id: d.id,
         .checkShiftTimestamp(selectedDate, settings.turno);
     };
     const onVisible = () => { if (document.visibilityState === 'visible') check(); };
-    const timer = window.setInterval(check, 15000);
+    const timer = window.setInterval(check, 35000);
     document.addEventListener('visibilitychange', onVisible);
     window.addEventListener('focus', onVisible);
     return () => {
@@ -1383,34 +1387,83 @@ hours: '--:-- - --:--',
         throw new Error('El módulo de reportes no se ha cargado. Recarga la aplicación e inténtalo nuevamente.');
       }
 
-      // 1. Load full-shift data in a SINGLE backend call. getShiftData reads all
-      // sectors at once (one spreadsheet open + one flat RTDB read + one
-      // previous-shift read), instead of one getSectorData call per sector.
-      // The backend script cache (60s) makes repeated generations nearly instant.
-      const res: any = await new Promise((resolve, reject) => {
-        if (typeof google !== 'undefined' && google?.script?.run) {
-          google.script.run
-            .withSuccessHandler(resolve)
-            .withFailureHandler(reject)
-            .getShiftData(date, shift, currentSector);
-        } else {
-          // Dev fallback
-          resolve({ units, allSectorSettings: sectorSettingsMap });
-        }
-      });
+      // 1. Cargar datos del turno completo.
+      // Optimizacion 1: reutilizar snapshot en memoria cuando ya tenemos el turno completo
+      // (Estadísticas/Mapa/Visualización) para evitar descargar ~360-400 KB de RTDB.
+      // Optimizacion 2: si hay que ir al servidor, pasar timestamp conocido y aceptar
+      // noChanges solo cuando exista un snapshot completo local como respaldo.
+      const sameShift = date === selectedDate && shift === settings.turno;
+      let localFullUnits: UnitData[] | null = null;
+      let localAllSectorSettings: Record<string, AppSettings> | null = null;
+      let localUpdatedAt: string | null = null;
 
-      let dataToUse: { units: UnitData[], allSectorSettings: Record<string, AppSettings> };
+      if (sameShift && (currentView === 'STATISTICS' || currentView === 'MAP') && (units.length > 0 || !!lastStatsTimestampRef.current)) {
+        localFullUnits = units;
+        localAllSectorSettings = sectorSettingsMap;
+        localUpdatedAt = lastStatsTimestampRef.current;
+      } else if (sameShift && currentView === 'VISUALIZATION' && Object.keys(visualizationSectorsData).length > 0) {
+        localFullUnits = SECTORS.flatMap(s => (visualizationSectorsData[s]?.units || []));
+        const mergedSettings: Record<string, AppSettings> = { ...sectorSettingsMap };
+        SECTORS.forEach(s => {
+          if (visualizationSectorsData[s]?.settings) {
+            mergedSettings[s] = { ...(mergedSettings[s] || {} as AppSettings), ...visualizationSectorsData[s].settings };
+          }
+        });
+        localAllSectorSettings = mergedSettings;
+        localUpdatedAt = lastShiftTimestampRef.current;
+      }
 
-      if (res && res.units) {
-        dataToUse = { units: res.units, allSectorSettings: res.allSectorSettings || {} };
-        console.info('[App] getShiftData (reporte) auth=' + JSON.stringify(res.auth) + ' units=' + res.units.length);
+      let dataToUse: { units: UnitData[]; allSectorSettings: Record<string, AppSettings> };
 
-        // Update local state and timestamp
-        setUnits(res.units);
-        if (res.allSectorSettings) setSectorSettingsMap(res.allSectorSettings);
-        if (res.updatedAt) lastShiftTimestampRef.current = res.updatedAt;
+      if (localFullUnits && localAllSectorSettings) {
+        dataToUse = { units: localFullUnits, allSectorSettings: localAllSectorSettings };
+        console.info('[App] reporte: reutilizando datos en memoria units=' + localFullUnits.length);
       } else {
-        throw new Error('No se pudo cargar la información del turno.');
+        const knownUpdatedAt = (sameShift && localUpdatedAt) ? localUpdatedAt : null;
+        const fetchShiftData = (lastTimestamp: string | null) => new Promise<any>((resolve, reject) => {
+          if (typeof google !== 'undefined' && google?.script?.run) {
+            google.script.run
+              .withSuccessHandler(resolve)
+              .withFailureHandler(reject)
+              .getShiftData(date, shift, currentSector, lastTimestamp);
+          } else {
+            // Dev fallback
+            resolve({ units, allSectorSettings: sectorSettingsMap });
+          }
+        });
+
+        const res: any = await fetchShiftData(knownUpdatedAt);
+
+        if (res && (res as any).noChanges) {
+          // Solo se llega aquí si se envió timestamp y existe snapshot local completo.
+          if (localFullUnits && localAllSectorSettings) {
+            dataToUse = { units: localFullUnits, allSectorSettings: localAllSectorSettings };
+            console.info('[App] reporte: noChanges, reutilizando snapshot local');
+          } else {
+            // Sin snapshot completo local: forzar lectura completa.
+            const fullRes: any = await fetchShiftData(null);
+            if (!fullRes || !fullRes.units) throw new Error('No se pudo cargar la información del turno.');
+            dataToUse = { units: fullRes.units, allSectorSettings: fullRes.allSectorSettings || {} };
+            console.info('[App] getShiftData (reporte, retry) auth=' + JSON.stringify(fullRes.auth) + ' units=' + fullRes.units.length);
+            if (sameShift) {
+              setUnits(fullRes.units);
+              if (fullRes.allSectorSettings) setSectorSettingsMap(fullRes.allSectorSettings);
+              if (fullRes.updatedAt) lastShiftTimestampRef.current = fullRes.updatedAt;
+            }
+          }
+        } else if (res && res.units) {
+          dataToUse = { units: res.units, allSectorSettings: res.allSectorSettings || {} };
+          console.info('[App] getShiftData (reporte) auth=' + JSON.stringify(res.auth) + ' units=' + res.units.length);
+
+          // Update local state and timestamp
+          if (sameShift) {
+            setUnits(res.units);
+            if (res.allSectorSettings) setSectorSettingsMap(res.allSectorSettings);
+            if (res.updatedAt) lastShiftTimestampRef.current = res.updatedAt;
+          }
+        } else {
+          throw new Error('No se pudo cargar la información del turno.');
+        }
       }
 
       if (type === 'operatividad') {
@@ -1620,7 +1673,7 @@ hours: '--:-- - --:--',
           onGlobalSave={handleGlobalSave}
           onHeaderSave={handleHeaderSave}
           onGeneratePDF={() => handleViewChange('REPORTS')}
-          onRefresh={currentView === 'PERSONNEL' ? loadPersonnel : () => loadData(selectedDate, settings.turno, currentView, false, true)}
+          onRefresh={currentView === 'PERSONNEL' ? loadPersonnel : () => loadData(selectedDate, settings.turno, currentView, false, false)}
           isSaving={saving}
           headerSaveStatus={headerSaveStatus}
           currentSector={currentSector}

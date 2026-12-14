@@ -569,12 +569,37 @@ function getMonthlyShiftData(yearMonth) {
   const cache = CacheService.getScriptCache();
   const cacheKey = 'MONTHLY_SHIFT_' + yearMonth;
   const cached = _cacheGetLarge(cache, cacheKey);
+  let cachedEntry = null;
   if (cached) {
     try {
-      console.log('[getMonthlyShiftData] CACHE HIT — month=' + yearMonth);
-      return JSON.parse(cached);
+      const parsed = JSON.parse(cached);
+      // Formato nuevo: { updatedAt, result }. Formato viejo: resultado directo.
+      cachedEntry = (parsed && parsed.result && parsed.updatedAt !== undefined)
+        ? parsed
+        : { updatedAt: null, result: parsed, legacy: true };
     } catch (e) { /* invalid cache */ }
   }
+
+  const indexRoot = 'monthly_index/' + yearMonth;
+  // Lectura barata del meta para validar cache (evita bajar el índice completo si no cambió).
+  let meta = null;
+  try { meta = rtdbGet(indexRoot + '/__meta'); } catch (eMeta) { meta = null; }
+  const metaUpdatedAt = meta && meta.updatedAt ? String(meta.updatedAt) : null;
+  const indexReady = !!(meta && meta.complete);
+
+  if (cachedEntry && cachedEntry.result) {
+    const sameMonth = cachedEntry.updatedAt && metaUpdatedAt && cachedEntry.updatedAt === metaUpdatedAt;
+    // Cache legado (sin updatedAt): solo se reutiliza si el mes ya está cerrado respecto a hoy.
+    const nowYm = Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'yyyy-MM');
+    const legacySafe = !!cachedEntry.legacy && String(yearMonth) < nowYm;
+    // Si no se pudo leer meta (cuota/timeout) pero hay cache, evitar bajar el índice completo.
+    const metaUnreadable = !meta && !metaUpdatedAt;
+    if (sameMonth || legacySafe || metaUnreadable) {
+      console.log('[getMonthlyShiftData] CACHE HIT — month=' + yearMonth + (sameMonth ? ' (fresh)' : (legacySafe ? ' (legacy)' : ' (meta unavailable)')));
+      return cachedEntry.result;
+    }
+  }
+
   console.log('[getMonthlyShiftData] START — month=' + yearMonth);
   const ss = SpreadsheetApp.openById(APP_CONFIG.MOBILE_DATA_SPREADSHEET_ID);
   const tz = ss.getSpreadsheetTimeZone();
@@ -595,12 +620,16 @@ function getMonthlyShiftData(yearMonth) {
   // Índice compacto del mes. Se construye una vez (lectura completa, mismo
   // costo que el método anterior) y desde entonces updateUnit y
   // _inheritLockedStatuses lo mantienen al día en sus PATCH existentes.
-  const indexRoot = 'monthly_index/' + yearMonth;
   let indexData = null;
-  try { indexData = rtdbGet(indexRoot); } catch (eIdx) { indexData = null; }
-  const indexReady = !!(indexData && indexData.__meta && indexData.__meta.complete);
-  const refs = [];
   if (indexReady) {
+    try { indexData = rtdbGet(indexRoot); } catch (eIdx) { indexData = null; }
+    if (!indexData && cachedEntry && cachedEntry.result) {
+      console.log('[getMonthlyShiftData] CACHE FALLBACK — index unreadable, month=' + yearMonth);
+      return cachedEntry.result;
+    }
+  }
+  const refs = [];
+  if (indexReady && indexData) {
     for (let i = 0; i < keys.length; i++) {
       const shiftKey = keys[i];
       const bucket = indexData[shiftKey];
@@ -694,7 +723,10 @@ function getMonthlyShiftData(yearMonth) {
   // unidades nuevas, asi que se refresca cada 30 min.
   const currentMonth = Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'yyyy-MM');
   const monthlyTtl = yearMonth < currentMonth ? 21600 : 1800;
-  _cachePutLarge(cache, cacheKey, JSON.stringify(result), monthlyTtl);
+  const resultUpdatedAt = (indexData && indexData.__meta && indexData.__meta.updatedAt)
+    ? indexData.__meta.updatedAt
+    : (metaUpdatedAt || new Date().toISOString());
+  _cachePutLarge(cache, cacheKey, JSON.stringify({ updatedAt: resultUpdatedAt, result: result }), monthlyTtl);
   return result;
 }
 
